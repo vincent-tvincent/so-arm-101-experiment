@@ -1,0 +1,1212 @@
+from __future__ import annotations
+
+import math
+import importlib.util
+import threading
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from so101_motion.interactive import (
+    BrowserInputRouter,
+    DiscreteEvent,
+    InputRouterConfig,
+    InteractiveController,
+    JawTargetIntegrator,
+    JogProfileName,
+    JointChordLimiter,
+    LatestOnlyIKWorker,
+    MotionLease,
+    MotionLeaseError,
+    OrientationMode,
+    PersistentMuJoCoSession,
+    ReasonCode,
+    ResolvedPose,
+    SemanticIKResolver,
+    camera_plane_error_rad,
+    camera_plane_rotation,
+    gripper_to_tool_rotation,
+    semantic_from_tool_rotation,
+    tool_rotation_from_semantic,
+    tool_to_gripper_rotation,
+)
+from so101_motion.interactive.models import InteractiveTarget
+from so101_motion.interactive.physical_runtime import (
+    _install_minimum_single_motor_retries,
+    make_official_follower_factory,
+)
+from so101_motion.interactive.transitions import (
+    ActiveTransition,
+    bounded_transition_return,
+    plan_preset_transition,
+    plan_wrist_roll_transition,
+    transition_rejection_reason,
+)
+from so101_motion.interactive.artifacts import PresetArtifact
+from so101_motion.models import ARM_JOINT_NAMES, MotionLimits
+
+
+ARM_ZERO = {name: 0.0 for name in ARM_JOINT_NAMES}
+
+
+class InstalledLeRobotCompatibilityTests(unittest.TestCase):
+    def test_motor_retry_wrapper_covers_group_reads(self) -> None:
+        calls = []
+
+        class Bus:
+            def read(self, data_name, motor, *, normalize=True, num_retry=0):
+                return None
+
+            def write(self, data_name, motor, value, *, normalize=True, num_retry=0):
+                return None
+
+            def sync_read(self, data_name, motors=None, *, normalize=True, num_retry=0):
+                calls.append(num_retry)
+                return {}
+
+        bus = Bus()
+        _install_minimum_single_motor_retries(bus, 3)
+        bus.sync_read("Present_Position")
+        self.assertEqual(calls, [3])
+
+    def test_dual_camera_factory_uses_public_lerobot_06_exports(self) -> None:
+        factory = make_official_follower_factory(
+            port="/dev/null",
+            robot_id="import-check-only",
+            calibration_dir=Path("/tmp/nonexistent-calibration"),
+            camera_indices={"global": 0, "wrist": 1},
+        )
+        robot = factory()
+        self.assertEqual(robot.cameras["global"].config.fps, 30)
+        self.assertEqual(robot.cameras["wrist"].config.fps, 30)
+        self.assertEqual(robot.bus.so101_minimum_single_motor_retries, 3)
+        self.assertIsNone(robot.config.max_relative_target)
+        self.assertEqual(
+            (
+                robot.cameras["global"].config.width,
+                robot.cameras["global"].config.height,
+            ),
+            (1280, 720),
+        )
+        self.assertEqual(
+            (
+                robot.cameras["wrist"].config.width,
+                robot.cameras["wrist"].config.height,
+            ),
+            (640, 480),
+        )
+
+
+class MutableClock:
+    def __init__(self, now_ns: int = 1_000_000_000) -> None:
+        self.now_ns = now_ns
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+
+class InputRouterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = MutableClock()
+        self.router = BrowserInputRouter(
+            InputRouterConfig(require_deadman=True),
+            clock_ns=self.clock,
+        )
+        self.assertTrue(
+            self.router.heartbeat(sequence=0, focus=True, visible=True)
+        )
+
+    def test_optional_deadman_and_shift_boost_with_diagonal_normalization(self) -> None:
+        self.router.key_down("KeyW", sequence=1)
+        self.router.key_down("KeyA", sequence=2)
+        self.router.key_down("KeyQ", sequence=3)
+        no_deadman = self.router.build_intent()
+        self.assertEqual(no_deadman.translation_velocity_W_m_s, (0.0, 0.0, 0.0))
+
+        self.router.key_down("ShiftLeft", sequence=4)
+        intent = self.router.build_intent()
+        self.assertTrue(intent.deadman_active)
+        self.assertEqual(intent.profile, JogProfileName.COARSE)
+        self.assertAlmostEqual(
+            np.linalg.norm(intent.translation_velocity_W_m_s), 0.040, places=12
+        )
+        self.assertGreater(intent.translation_velocity_W_m_s[0], 0.0)
+        self.assertGreater(intent.translation_velocity_W_m_s[1], 0.0)
+        self.assertGreater(intent.translation_velocity_W_m_s[2], 0.0)
+
+    def test_continuous_motion_can_be_configured_without_deadman(self) -> None:
+        router = BrowserInputRouter(clock_ns=self.clock)
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("KeyW", sequence=1)
+
+        intent = router.build_intent()
+
+        self.assertFalse(intent.deadman_active)
+        self.assertGreater(intent.translation_velocity_W_m_s[0], 0.0)
+
+    def test_shift_temporarily_uses_maximum_profile_then_restores_selection(self) -> None:
+        router = BrowserInputRouter(clock_ns=self.clock)
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("Digit1", sequence=1)
+        router.key_down("KeyW", sequence=2)
+        fine = router.build_intent()
+
+        router.key_down("ShiftLeft", sequence=3)
+        boosted = router.build_intent()
+
+        router.key_up("ShiftLeft", sequence=4)
+        restored = router.build_intent()
+
+        self.assertEqual(router.selected_profile, JogProfileName.FINE)
+        self.assertEqual(fine.profile, JogProfileName.FINE)
+        self.assertEqual(boosted.profile, JogProfileName.COARSE)
+        self.assertGreater(
+            boosted.translation_velocity_W_m_s[0],
+            fine.translation_velocity_W_m_s[0],
+        )
+        self.assertEqual(restored.profile, JogProfileName.FINE)
+        self.assertEqual(
+            restored.translation_velocity_W_m_s,
+            fine.translation_velocity_W_m_s,
+        )
+
+    def test_q_is_up_e_is_down_and_u_o_are_continuous(self) -> None:
+        self.router.key_down("ShiftLeft", sequence=1)
+        self.router.key_down("KeyQ", sequence=2)
+        self.router.key_down("KeyU", sequence=3)
+        first = self.router.build_intent()
+        self.assertGreater(first.translation_velocity_W_m_s[2], 0.0)
+        self.assertGreater(first.jaw_velocity_units_s, 0.0)
+
+        self.router.key_up("KeyQ", sequence=4)
+        self.router.key_down("KeyE", sequence=5)
+        self.router.key_down("KeyO", sequence=6)
+        second = self.router.build_intent()
+        self.assertLess(second.translation_velocity_W_m_s[2], 0.0)
+        self.assertEqual(second.jaw_velocity_units_s, 0.0)
+
+    def test_orientation_signs_and_profile_keys(self) -> None:
+        router = BrowserInputRouter(clock_ns=self.clock)
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("Digit1", sequence=1)
+        router.key_down("KeyI", sequence=2)
+        router.key_down("KeyJ", sequence=3)
+        intent = router.build_intent()
+        self.assertEqual(router.selected_profile, JogProfileName.FINE)
+        self.assertEqual(intent.profile, JogProfileName.FINE)
+        self.assertAlmostEqual(intent.elevation_rate_rad_s, math.radians(5.0))
+        self.assertAlmostEqual(intent.tool_roll_rate_rad_s, -math.radians(5.0))
+
+    def test_edge_events_ignore_repeat_and_ctrl_shortcuts(self) -> None:
+        self.router.key_down("KeyM", sequence=1)
+        self.router.key_down("KeyM", sequence=2)
+        first = self.router.build_intent()
+        second = self.router.build_intent()
+        self.assertEqual(first.discrete_events, (DiscreteEvent.TOGGLE_POSITION_ONLY,))
+        self.assertEqual(second.discrete_events, ())
+
+        self.router.key_down("KeyH", sequence=3)
+        partial_home = self.router.build_intent()
+        self.assertIn(
+            DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
+            partial_home.discrete_events,
+        )
+        self.router.key_up("KeyH", sequence=4)
+        self.router.key_down("ShiftLeft", sequence=5)
+        self.router.key_down("KeyH", sequence=6)
+        full_home = self.router.build_intent()
+        self.assertIn(DiscreteEvent.REQUEST_HOME, full_home.discrete_events)
+
+    def test_three_wrist_view_shortcuts_are_edge_triggered(self) -> None:
+        cases = (
+            ("BracketLeft", DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90),
+            ("Backslash", DiscreteEvent.WRIST_ROLL_REFERENCE),
+            ("BracketRight", DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90),
+        )
+        sequence = 1
+        for code, expected in cases:
+            self.router.key_down(code, sequence=sequence)
+            sequence += 1
+            self.assertEqual(
+                self.router.build_intent().discrete_events,
+                (expected,),
+            )
+            self.router.key_up(code, sequence=sequence)
+            sequence += 1
+
+    def test_ui_can_queue_one_discrete_event(self) -> None:
+        self.router.queue_event(DiscreteEvent.REQUEST_HOME)
+        intent = self.router.build_intent()
+        self.assertEqual(intent.discrete_events, (DiscreteEvent.REQUEST_HOME,))
+        self.assertEqual(self.router.build_intent().discrete_events, ())
+    def test_focus_loss_and_stale_heartbeat_clear_held_keys(self) -> None:
+        self.router.key_down("ShiftLeft", sequence=1)
+        self.router.key_down("KeyW", sequence=2)
+        self.clock.now_ns += 300_000_000
+        stale = self.router.build_intent()
+        self.assertFalse(stale.input_fresh)
+        self.assertEqual(stale.held_codes, ())
+        self.assertEqual(stale.translation_velocity_W_m_s, (0.0, 0.0, 0.0))
+
+    def test_quick_deadman_chord_produces_exactly_one_motion_tick(self) -> None:
+        self.router.key_down("ShiftLeft", sequence=1)
+        self.router.key_down("KeyS", sequence=2)
+        self.router.key_up("KeyS", sequence=3)
+        self.router.key_up("ShiftLeft", sequence=4)
+
+        tap = self.router.build_intent()
+        self.assertFalse(tap.deadman_active)
+        self.assertLess(tap.translation_velocity_W_m_s[0], 0.0)
+        self.assertEqual(
+            self.router.build_intent().translation_velocity_W_m_s,
+            (0.0, 0.0, 0.0),
+        )
+
+    def test_out_of_order_client_sequence_is_rejected(self) -> None:
+        self.assertTrue(self.router.key_down("KeyW", sequence=1))
+        self.assertFalse(self.router.key_up("KeyW", sequence=1))
+        self.assertIn("KeyW", self.router.held_codes)
+
+    def test_new_control_client_resets_sequence_and_keys(self) -> None:
+        self.router.key_down("KeyW", sequence=1)
+        self.router.reset_client()
+        self.assertEqual(self.router.held_codes, ())
+        self.assertTrue(
+            self.router.heartbeat(sequence=0, focus=True, visible=True)
+        )
+
+    def test_control_frame_yaw_rotates_only_xy(self) -> None:
+        router = BrowserInputRouter(
+            InputRouterConfig(control_frame_yaw_rad=math.pi / 2.0),
+            clock_ns=self.clock,
+        )
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("ShiftLeft", sequence=1)
+        router.key_down("KeyW", sequence=2)
+        intent = router.build_intent()
+        self.assertAlmostEqual(intent.translation_velocity_W_m_s[0], 0.0, places=12)
+        self.assertGreater(intent.translation_velocity_W_m_s[1], 0.0)
+
+
+class TransitionDispatchTests(unittest.TestCase):
+    def test_absolute_wrist_roll_transition_preserves_other_joints(self) -> None:
+        from so101_motion import SO101MotionPlanner
+
+        planner = SO101MotionPlanner(
+            Path("SO-ARM100/Simulation/SO101/so101_new_calib.urdf").resolve()
+        )
+        measured = {
+            "shoulder_pan": 0.0,
+            "shoulder_lift": -50.0,
+            "elbow_flex": 65.0,
+            "wrist_flex": 0.0,
+            "wrist_roll": 12.0,
+            "gripper": 3.36,
+        }
+        limits = MotionLimits(
+            control_rate_hz=30.0,
+            max_joint_speed_deg_s=10.0,
+            max_joint_acceleration_deg_s2=20.0,
+        )
+        plan = plan_wrist_roll_transition(
+            planner,
+            measured,
+            90.0,
+            limits,
+        )
+        endpoint = plan.samples[-1].joint_positions_deg
+        self.assertEqual(endpoint["wrist_roll"], 90.0)
+        for sample in plan.samples:
+            for name in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"):
+                self.assertEqual(sample.joint_positions_deg[name], measured[name])
+            self.assertEqual(sample.gripper_position, measured["gripper"])
+
+        moved_measured = {**measured, "wrist_roll": -35.0}
+        repeated = plan_wrist_roll_transition(
+            planner,
+            moved_measured,
+            90.0,
+            limits,
+        )
+        self.assertEqual(repeated.samples[-1].joint_positions_deg["wrist_roll"], 90.0)
+
+        with self.assertRaisesRegex(ValueError, "outside the URDF range"):
+            plan_wrist_roll_transition(
+                planner,
+                measured,
+                190.0,
+                limits,
+            )
+        self.assertIs(
+            transition_rejection_reason(ValueError("outside the URDF range")),
+            ReasonCode.JOINT_LIMIT,
+        )
+
+    def test_partial_home_preserves_wrist_roll_and_gripper_for_every_sample(self) -> None:
+        from so101_motion import SO101MotionPlanner
+
+        planner = SO101MotionPlanner(
+            Path("SO-ARM100/Simulation/SO101/so101_new_calib.urdf").resolve()
+        )
+        measured = {
+            "shoulder_pan": 18.0,
+            "shoulder_lift": -30.0,
+            "elbow_flex": 40.0,
+            "wrist_flex": 20.0,
+            "wrist_roll": 37.0,
+            "gripper": 24.0,
+        }
+        home = {
+            "shoulder_pan": 0.0,
+            "shoulder_lift": -50.0,
+            "elbow_flex": 65.0,
+            "wrist_flex": 0.0,
+            "wrist_roll": 0.0,
+        }
+        preset = PresetArtifact(
+            name="home",
+            robot_id="test",
+            joint_positions_deg=home,
+            gripper_position=3.0,
+            gripper_policy="explicit",
+            entry_anchor_deg=home,
+            allowed_entry_region_deg={name: (-180.0, 180.0) for name in ARM_JOINT_NAMES},
+            motion_limits=MotionLimits(
+                control_rate_hz=30.0,
+                max_joint_speed_deg_s=10.0,
+                max_joint_acceleration_deg_s2=20.0,
+            ),
+        )
+        plan = plan_preset_transition(
+            planner,
+            measured,
+            preset,
+            preserve_joint_names=("wrist_roll",),
+            preserve_gripper=True,
+        )
+
+        for sample in plan.samples:
+            self.assertEqual(sample.joint_positions_deg["wrist_roll"], 37.0)
+            self.assertEqual(sample.gripper_position, 24.0)
+        endpoint = plan.samples[-1].joint_positions_deg
+        for name in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"):
+            self.assertEqual(endpoint[name], home[name])
+
+    def test_accepts_quantized_and_clipped_return_on_requested_path(self) -> None:
+        effective = {"shoulder_lift": -60.0, "elbow_flex": 95.0}
+        accepted = bounded_transition_return(
+            {"shoulder_lift.pos": -57.0, "elbow_flex.pos": 94.96},
+            {"shoulder_lift.pos": -58.0, "elbow_flex.pos": 94.989},
+            effective,
+        )
+        self.assertEqual(accepted["shoulder_lift.pos"], -58.0)
+        self.assertEqual(accepted["elbow_flex.pos"], 94.989)
+
+    def test_rejects_transition_reversal_or_overshoot(self) -> None:
+        with self.assertRaisesRegex(ValueError, "outside bounded"):
+            bounded_transition_return(
+                {"shoulder_lift.pos": -57.0},
+                {"shoulder_lift.pos": -60.5},
+                {"shoulder_lift": -60.0},
+            )
+
+    def test_transition_holds_sample_until_measured_tracking_arrives(self) -> None:
+        class Sample:
+            def __init__(self, value):
+                self.value = value
+
+            def to_lerobot_action(self):
+                return {"shoulder_lift.pos": self.value}
+
+        class Plan:
+            samples = (Sample(-60.0), Sample(-59.0), Sample(-58.0))
+
+        transition = ActiveTransition(Plan(), "test")
+        self.assertEqual(
+            transition.next_sparse({"shoulder_lift": -60.0}),
+            {"shoulder_lift.pos": -59.0},
+        )
+        self.assertEqual(
+            transition.next_sparse({"shoulder_lift": -62.1}),
+            {"shoulder_lift.pos": -58.0},
+        )
+        self.assertEqual(
+            transition.next_sparse({"shoulder_lift": -53.9}),
+            {"shoulder_lift.pos": -58.0},
+        )
+        self.assertFalse(transition.complete)
+        self.assertEqual(transition.next_sparse({"shoulder_lift": -54.0}), {})
+        self.assertTrue(transition.complete)
+
+    def test_transition_accepts_observed_three_point_four_degree_settling_error(self) -> None:
+        class Sample:
+            def __init__(self, value):
+                self.value = value
+
+            def to_lerobot_action(self):
+                return {"elbow_flex.pos": self.value}
+
+        class Plan:
+            samples = (Sample(68.4), Sample(65.0))
+
+        transition = ActiveTransition(Plan(), "partial-home")
+        self.assertEqual(transition.next_sparse({"elbow_flex": 68.4}), {})
+        self.assertTrue(transition.complete)
+
+    def test_transition_logs_endpoint_residual_without_per_tick_spam(self) -> None:
+        class Sample:
+            def __init__(self, value):
+                self.value = value
+
+            def to_lerobot_action(self):
+                return {"elbow_flex.pos": self.value}
+
+        class Plan:
+            samples = (Sample(68.4), Sample(65.0))
+
+        transition = ActiveTransition(Plan(), "partial-home")
+        with self.assertLogs(
+            "so101_motion.interactive.transitions", level="INFO"
+        ) as first:
+            transition.next_sparse(
+                {"elbow_flex": 69.1}, arrival_tolerance_deg=4.0
+            )
+        self.assertIn("transition_endpoint_wait", first.output[0])
+        self.assertIn("elbow_flex measured=69.100", first.output[0])
+        self.assertIn("error=+4.100", first.output[0])
+
+        with self.assertNoLogs(
+            "so101_motion.interactive.transitions", level="INFO"
+        ):
+            for _ in range(18):
+                transition.next_sparse(
+                    {"elbow_flex": 69.1}, arrival_tolerance_deg=4.0
+                )
+
+        with self.assertLogs(
+            "so101_motion.interactive.transitions", level="WARNING"
+        ) as repeated:
+            transition.next_sparse(
+                {"elbow_flex": 69.1}, arrival_tolerance_deg=4.0
+            )
+        self.assertIn("attempt=20", repeated.output[0])
+
+        with self.assertLogs(
+            "so101_motion.interactive.transitions", level="INFO"
+        ) as completed:
+            self.assertEqual(
+                transition.next_sparse(
+                    {"elbow_flex": 68.4}, arrival_tolerance_deg=4.0
+                ),
+                {},
+            )
+        self.assertIn("transition_complete", completed.output[0])
+
+
+class FrameMathTests(unittest.TestCase):
+    def test_tool_gripper_conversion_round_trip(self) -> None:
+        tool = tool_rotation_from_semantic(0.3, -0.4, 1.2)
+        recovered = gripper_to_tool_rotation(tool_to_gripper_rotation(tool))
+        np.testing.assert_allclose(recovered, tool, atol=1e-12)
+
+    def test_semantic_orientation_round_trip(self) -> None:
+        for elevation in (-math.pi / 2.0, -0.4, 0.0, 0.6, math.pi / 2.0):
+            tool = tool_rotation_from_semantic(elevation, 0.35, -0.8)
+            actual_elevation, actual_roll, actual_azimuth = semantic_from_tool_rotation(
+                tool, previous_azimuth_rad=-0.8
+            )
+            self.assertAlmostEqual(actual_elevation, elevation, places=10)
+            self.assertAlmostEqual(actual_roll, 0.35, places=10)
+            if abs(abs(elevation) - math.pi / 2.0) > 1e-8:
+                self.assertAlmostEqual(actual_azimuth, -0.8, places=10)
+
+    def test_camera_plane_error_ignores_in_plane_yaw_but_keeps_branch(self) -> None:
+        camera_GK = np.eye(3)
+        first = camera_plane_rotation(-1, 0.0)
+        second = camera_plane_rotation(-1, 1.7)
+        first_error, first_branch = camera_plane_error_rad(first, camera_GK)
+        second_error, second_branch = camera_plane_error_rad(second, camera_GK)
+        self.assertAlmostEqual(first_error, 0.0)
+        self.assertAlmostEqual(second_error, 0.0)
+        self.assertEqual(first_branch, -1)
+        self.assertEqual(second_branch, -1)
+        self.assertFalse(np.allclose(first, second))
+
+
+class OnlineLimiterTests(unittest.TestCase):
+    def test_joint_chord_uses_one_progress_factor(self) -> None:
+        limiter = JointChordLimiter(
+            ("a", "b"), max_speed=10.0, max_acceleration=20.0
+        )
+        proposal = limiter.propose(
+            {"a": 0.0, "b": 0.0}, {"a": 10.0, "b": -20.0}, dt_s=0.1
+        )
+        self.assertTrue(proposal.feasible)
+        self.assertTrue(proposal.limited)
+        self.assertAlmostEqual(
+            proposal.joint_positions["b"] / proposal.joint_positions["a"],
+            -2.0,
+        )
+        for name in ("a", "b"):
+            self.assertLessEqual(abs(proposal.joint_velocities[name]), 2.0 + 1e-12)
+
+    def test_limiter_state_changes_only_after_commit(self) -> None:
+        limiter = JointChordLimiter(("a",), max_speed=10.0, max_acceleration=10.0)
+        first = limiter.propose({"a": 0.0}, {"a": 1.0}, dt_s=0.1)
+        second_without_commit = limiter.propose(
+            {"a": 0.0}, {"a": 1.0}, dt_s=0.1
+        )
+        self.assertEqual(first.progress, second_without_commit.progress)
+        limiter.commit(first)
+        second = limiter.propose(
+            {"a": first.joint_positions["a"]}, {"a": 1.0}, dt_s=0.1
+        )
+        self.assertGreater(
+            abs(second.joint_velocities["a"]), abs(first.joint_velocities["a"])
+        )
+
+    def test_limiter_brakes_remembered_velocity_during_a_position_hold(self) -> None:
+        limiter = JointChordLimiter(("a",), max_speed=10.0, max_acceleration=20.0)
+        forward = limiter.propose({"a": 0.0}, {"a": 1.0}, dt_s=0.1)
+        limiter.commit(forward)
+        self.assertGreater(limiter.committed_velocity["a"], 0.0)
+
+        braked = limiter.brake(dt_s=0.1)
+
+        self.assertEqual(braked["a"], 0.0)
+        reverse = limiter.propose(
+            {"a": forward.joint_positions["a"]}, {"a": -1.0}, dt_s=0.1
+        )
+        self.assertTrue(reverse.feasible)
+        self.assertGreater(reverse.progress, 0.0)
+        self.assertLess(reverse.joint_velocities["a"], 0.0)
+
+    def test_jaw_direction_uses_configured_endpoints_and_is_transactional(self) -> None:
+        jaw = JawTargetIntegrator(
+            open_endpoint_units=100.0,
+            close_endpoint_units=0.0,
+            max_speed_units_s=20.0,
+            max_acceleration_units_s2=100.0,
+            initial_position=50.0,
+        )
+        close = jaw.propose(close_velocity_units_s=20.0, dt_s=0.1)
+        self.assertLess(close.commanded_position, 50.0)
+        self.assertEqual(jaw.accepted_position, 50.0)
+        jaw.commit(close)
+        self.assertEqual(jaw.accepted_position, close.commanded_position)
+        opening = jaw.propose(close_velocity_units_s=-20.0, dt_s=0.1)
+        self.assertGreater(opening.commanded_velocity_units_s, -20.0)
+
+
+class MotionLeaseTests(unittest.TestCase):
+    def test_stop_invalidates_old_epoch_and_releases_owner(self) -> None:
+        lease = MotionLease()
+        acquired = lease.acquire("teleop")
+        lease.require(owner="teleop", epoch=acquired.epoch)
+        stopped = lease.invalidate_and_release()
+        self.assertGreater(stopped.epoch, acquired.epoch)
+        with self.assertRaises(MotionLeaseError):
+            lease.require(owner="teleop", epoch=acquired.epoch)
+        replay = lease.acquire("replay")
+        lease.require(owner="replay", epoch=replay.epoch)
+
+    def test_only_one_motion_owner_is_allowed(self) -> None:
+        lease = MotionLease()
+        lease.acquire("teleop")
+        with self.assertRaises(MotionLeaseError):
+            lease.acquire("replay")
+
+
+class IKWorkerTests(unittest.TestCase):
+    def test_invalidation_marks_completed_result_stale(self) -> None:
+        gate = threading.Event()
+        worker: LatestOnlyIKWorker[int] = LatestOnlyIKWorker()
+        try:
+            worker.submit(
+                lambda: (gate.wait(), 7)[1],
+                deadline_ns=time.monotonic_ns() + 1_000_000_000,
+            )
+            worker.invalidate()
+            gate.set()
+            result = None
+            for _ in range(100):
+                result = worker.poll()
+                if result is not None:
+                    break
+                time.sleep(0.005)
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertTrue(result.stale)
+            self.assertEqual(result.value, 7)
+        finally:
+            gate.set()
+            worker.close()
+
+    def test_result_reports_missed_deadline(self) -> None:
+        clock = MutableClock()
+        worker: LatestOnlyIKWorker[int] = LatestOnlyIKWorker(clock_ns=clock)
+        try:
+            worker.submit(lambda: 3, deadline_ns=clock.now_ns + 100)
+            time.sleep(0.01)
+            clock.now_ns += 101
+            result = worker.poll()
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertTrue(result.missed_deadline)
+        finally:
+            worker.close()
+
+
+class FakeResolver:
+    def __init__(self) -> None:
+        self.camera_rotation_GK = None
+        self.resolve_calls = 0
+        self.fail = False
+
+    def latch_from_measured(
+        self,
+        measured,
+        *,
+        jaw_position=None,
+        orientation_mode=OrientationMode.ELEVATION_ROLL,
+        previous_azimuth_rad=0.0,
+    ) -> InteractiveTarget:
+        gripper = float(measured.get("gripper", 0.0) if jaw_position is None else jaw_position)
+        return InteractiveTarget(
+            position_W_m=(
+                float(measured["shoulder_pan"]) / 1000.0,
+                float(measured["shoulder_lift"]) / 1000.0,
+                float(measured["elbow_flex"]) / 1000.0,
+            ),
+            orientation_mode=orientation_mode,
+            orientation_quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+            elevation_rad=0.0,
+            tool_roll_rad=0.0,
+            free_azimuth_rad=previous_azimuth_rad,
+            jaw_position=gripper,
+        )
+
+    def resolve(self, target, *, seed_joint_positions_deg) -> ResolvedPose:
+        self.resolve_calls += 1
+        if self.fail:
+            from so101_motion import IKPlanningError
+
+            raise IKPlanningError("fake unreachable")
+        joints = dict(seed_joint_positions_deg)
+        joints["shoulder_pan"] = target.position_W_m[0] * 1000.0
+        joints["shoulder_lift"] = target.position_W_m[1] * 1000.0
+        joints["elbow_flex"] = target.position_W_m[2] * 1000.0
+        return ResolvedPose(
+            target=target,
+            joint_positions_deg=joints,
+            achieved_position_W_m=target.position_W_m,
+            achieved_orientation_quaternion_xyzw=target.orientation_quaternion_xyzw,
+            position_error_m=0.0,
+            semantic_error_rad=0.0,
+            chosen_free_angle_rad=target.free_azimuth_rad,
+            ik_iterations=1,
+        )
+
+
+def fresh_intent(**overrides) -> object:
+    defaults = dict(
+        sequence=0,
+        source_monotonic_ns=1,
+        held_codes=("ShiftLeft",),
+        translation_velocity_W_m_s=(0.0, 0.0, 0.0),
+        elevation_rate_rad_s=0.0,
+        tool_roll_rate_rad_s=0.0,
+        jaw_velocity_units_s=0.0,
+        profile=JogProfileName.NORMAL,
+        deadman_active=True,
+        input_fresh=True,
+        discrete_events=(),
+    )
+    defaults.update(overrides)
+    from so101_motion.interactive import ControlIntent
+
+    return ControlIntent(**defaults)
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.resolver = FakeResolver()
+        self.controller = InteractiveController(
+            self.resolver,  # type: ignore[arg-type]
+            JointChordLimiter(
+                ARM_JOINT_NAMES, max_speed=20.0, max_acceleration=200.0
+            ),
+            JawTargetIntegrator(
+                open_endpoint_units=0.0,
+                close_endpoint_units=100.0,
+                max_speed_units_s=20.0,
+                max_acceleration_units_s2=200.0,
+                initial_position=50.0,
+            ),
+        )
+        self.measured = {**ARM_ZERO, "gripper": 50.0}
+        self.controller.initialize(self.measured)
+        self.dispatched: list[dict[str, float]] = []
+
+    def dispatch(self, action):
+        frozen = dict(action)
+        self.dispatched.append(frozen)
+        return frozen
+
+    def test_jaw_only_skips_ik_and_dispatches_only_gripper(self) -> None:
+        decision = self.controller.step(
+            fresh_intent(jaw_velocity_units_s=10.0),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertTrue(decision.accepted)
+        self.assertEqual(self.resolver.resolve_calls, 0)
+        self.assertEqual(set(self.dispatched[0]), {"gripper.pos"})
+
+    def test_failed_mixed_arm_and_jaw_chord_dispatches_neither(self) -> None:
+        self.resolver.fail = True
+        before = self.controller.accepted_target
+        decision = self.controller.step(
+            fresh_intent(
+                translation_velocity_W_m_s=(0.005, 0.0, 0.0),
+                jaw_velocity_units_s=10.0,
+            ),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertFalse(decision.accepted)
+        self.assertEqual(decision.reason_code, ReasonCode.IK_NO_CONVERGENCE)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(self.controller.accepted_target, before)
+        self.assertEqual(self.controller.jaw_integrator.accepted_position, 50.0)
+
+    def test_xyz_step_dispatches_sparse_arm_target(self) -> None:
+        decision = self.controller.step(
+            fresh_intent(translation_velocity_W_m_s=(0.005, 0.0, 0.0)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertTrue(decision.accepted)
+        self.assertIn("shoulder_pan.pos", self.dispatched[0])
+        self.assertNotIn("gripper.pos", self.dispatched[0])
+
+    def test_direction_reversal_brakes_then_moves_without_rate_limit_error(self) -> None:
+        controller = InteractiveController(
+            FakeResolver(),  # type: ignore[arg-type]
+            JointChordLimiter(
+                ARM_JOINT_NAMES, max_speed=10.0, max_acceleration=20.0
+            ),
+            JawTargetIntegrator(
+                open_endpoint_units=0.0,
+                close_endpoint_units=100.0,
+                max_speed_units_s=20.0,
+                max_acceleration_units_s2=40.0,
+                initial_position=50.0,
+            ),
+        )
+        controller.initialize(self.measured)
+        dispatched: list[dict[str, float]] = []
+
+        def dispatch(action):
+            dispatched.append(dict(action))
+            return dict(action)
+
+        forward = controller.step(
+            fresh_intent(translation_velocity_W_m_s=(0.005, 0.0, 0.0)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=dispatch,
+        )
+        braking = controller.step(
+            fresh_intent(translation_velocity_W_m_s=(-0.005, 0.0, 0.0)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=dispatch,
+        )
+        reverse = controller.step(
+            fresh_intent(translation_velocity_W_m_s=(-0.005, 0.0, 0.0)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=dispatch,
+        )
+
+        self.assertEqual(forward.reason_code, ReasonCode.OK)
+        self.assertTrue(braking.accepted)
+        self.assertEqual(braking.reason_code, ReasonCode.NO_CHANGE)
+        self.assertIn("direction reversal", braking.message)
+        self.assertEqual(reverse.reason_code, ReasonCode.OK)
+        self.assertLess(
+            dispatched[-1]["shoulder_pan.pos"],
+            dispatched[0]["shoulder_pan.pos"],
+        )
+
+    def test_position_only_toggle_latches_without_dispatch(self) -> None:
+        decision = self.controller.step(
+            fresh_intent(discrete_events=(DiscreteEvent.TOGGLE_POSITION_ONLY,)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertTrue(decision.accepted)
+        self.assertEqual(
+            self.controller.accepted_target.orientation_mode,
+            OrientationMode.POSITION_ONLY,
+        )
+        self.assertEqual(self.dispatched, [])
+
+    def test_alignment_shortcuts_do_not_jump_in_one_tick(self) -> None:
+        decision = self.controller.step(
+            fresh_intent(discrete_events=(DiscreteEvent.ALIGN_STRAIGHT_DOWN,)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertFalse(decision.accepted)
+        self.assertEqual(decision.reason_code, ReasonCode.PRESET_UNAVAILABLE)
+        self.assertEqual(self.dispatched, [])
+
+    def test_dispatch_alteration_does_not_commit_accumulators(self) -> None:
+        before = self.controller.accepted_target
+
+        def clipped(action):
+            return {name: value / 2.0 for name, value in action.items()}
+
+        decision = self.controller.step(
+            fresh_intent(jaw_velocity_units_s=10.0),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=clipped,
+        )
+        self.assertFalse(decision.accepted)
+        self.assertEqual(decision.reason_code, ReasonCode.ACTION_ALTERED)
+        self.assertEqual(self.controller.accepted_target, before)
+        self.assertEqual(
+            self.controller.effective_dispatched_target["gripper"], 25.5
+        )
+
+    def test_dispatch_exception_does_not_commit_accumulators(self) -> None:
+        def failed(_action):
+            raise RuntimeError("fake backend failure")
+
+        decision = self.controller.step(
+            fresh_intent(jaw_velocity_units_s=10.0),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=failed,
+        )
+        self.assertFalse(decision.accepted)
+        self.assertEqual(decision.reason_code, ReasonCode.DISPATCH_FAILED)
+        self.assertEqual(self.controller.jaw_integrator.accepted_position, 50.0)
+
+    def test_camera_lock_requires_extrinsic(self) -> None:
+        decision = self.controller.step(
+            fresh_intent(discrete_events=(DiscreteEvent.TOGGLE_CAMERA_LOCK,)),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+        self.assertFalse(decision.accepted)
+        self.assertEqual(
+            decision.reason_code, ReasonCode.CAMERA_EXTRINSIC_UNAVAILABLE
+        )
+
+
+class SemanticIKIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from so101_motion import SO101MotionPlanner
+
+        urdf = Path("SO-ARM100/Simulation/SO101/so101_new_calib.urdf").resolve()
+        if not urdf.is_file():
+            raise unittest.SkipTest("official SO-101 URDF is unavailable")
+        cls.resolver = SemanticIKResolver(SO101MotionPlanner(urdf))
+        cls.start = {
+            "shoulder_pan": 0.0,
+            "shoulder_lift": -50.0,
+            "elbow_flex": 65.0,
+            "wrist_flex": 0.0,
+            "wrist_roll": 0.0,
+            "gripper": 3.36,
+        }
+
+    def test_position_only_reuses_official_lerobot_ik(self) -> None:
+        latched = self.resolver.latch_from_measured(self.start)
+        target = replace(
+            latched,
+            orientation_mode=OrientationMode.POSITION_ONLY,
+            position_W_m=(
+                latched.position_W_m[0] + 0.001,
+                latched.position_W_m[1],
+                latched.position_W_m[2],
+            ),
+        )
+        solved = self.resolver.resolve(
+            target, seed_joint_positions_deg=self.start
+        )
+        self.assertLess(solved.position_error_m, 0.0005)
+        self.assertIsNone(solved.semantic_error_rad)
+
+    def test_elevation_roll_search_preserves_semantic_orientation(self) -> None:
+        latched = self.resolver.latch_from_measured(self.start)
+        target = replace(
+            latched,
+            position_W_m=(
+                latched.position_W_m[0] + 0.001,
+                latched.position_W_m[1],
+                latched.position_W_m[2],
+            ),
+        )
+        solved = self.resolver.resolve(
+            target, seed_joint_positions_deg=self.start
+        )
+        self.assertLess(solved.position_error_m, 0.0005)
+        self.assertIsNotNone(solved.semantic_error_rad)
+        assert solved.semantic_error_rad is not None
+        self.assertLess(solved.semantic_error_rad, math.radians(2.0))
+
+    def test_camera_mounted_wrist_pose_accepts_both_lateral_directions(self) -> None:
+        measured = {
+            "shoulder_pan": -0.4,
+            "shoulder_lift": -49.9,
+            "elbow_flex": 68.7,
+            "wrist_flex": 1.7,
+            "wrist_roll": -111.0,
+            "gripper": 12.5,
+        }
+        latched = self.resolver.latch_from_measured(measured)
+        for offset_m in (-0.001333, 0.001333):
+            with self.subTest(offset_m=offset_m):
+                solved = self.resolver.resolve(
+                    replace(
+                        latched,
+                        position_W_m=(
+                            latched.position_W_m[0],
+                            latched.position_W_m[1] + offset_m,
+                            latched.position_W_m[2],
+                        ),
+                    ),
+                    seed_joint_positions_deg=measured,
+                )
+                self.assertLess(solved.position_error_m, 0.0005)
+                assert solved.semantic_error_rad is not None
+                self.assertLess(solved.semantic_error_rad, math.radians(2.0))
+
+
+class MuJoCoSessionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.scene = Path("SO-ARM100/Simulation/SO101/scene.xml").resolve()
+
+    def test_sparse_dispatch_obeys_motion_epoch(self) -> None:
+        if not self.scene.is_file():
+            self.skipTest("official MuJoCo scene is unavailable")
+        lease = MotionLease()
+        session = PersistentMuJoCoSession(
+            self.scene, motion_lease=lease, control_rate_hz=30.0
+        )
+        session.connect()
+        try:
+            session.reset_to_pose(
+                {
+                    "shoulder_pan": 0.0,
+                    "shoulder_lift": -50.0,
+                    "elbow_flex": 65.0,
+                    "wrist_flex": 0.0,
+                    "wrist_roll": 0.0,
+                    "gripper": 3.36,
+                }
+            )
+            active = lease.acquire("teleop")
+            returned = session.dispatch_sparse(
+                {"shoulder_pan.pos": 1.0},
+                owner="teleop",
+                motion_lease_epoch=active.epoch,
+            )
+            self.assertEqual(returned, {"shoulder_pan.pos": 1.0})
+            lease.invalidate_and_release()
+            with self.assertRaises(MotionLeaseError):
+                session.dispatch_sparse(
+                    {"shoulder_pan.pos": 2.0},
+                    owner="teleop",
+                    motion_lease_epoch=active.epoch,
+                )
+        finally:
+            session.close()
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("fastapi")
+    and importlib.util.find_spec("starlette.testclient"),
+    "interactive UI optional dependencies are unavailable",
+)
+class InteractiveServerTests(unittest.TestCase):
+    def test_loopback_websocket_and_single_control_lease(self) -> None:
+        import asyncio
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from fastapi.testclient import TestClient
+
+        from so101_motion.interactive.server import create_app
+
+        class FakeRuntime:
+            def __init__(self) -> None:
+                self.control_client_id = None
+                self.closed = False
+
+            def register_client(self, client_id):
+                if self.control_client_id is None:
+                    self.control_client_id = client_id
+                    return "control"
+                return "observer"
+
+            def release_client(self, client_id):
+                if self.control_client_id == client_id:
+                    self.control_client_id = None
+
+            def handle_control_message(self, client_id, message):
+                if client_id != self.control_client_id:
+                    raise PermissionError("observer")
+                if message.get("type") == "test_failure":
+                    raise RuntimeError("simulated control failure")
+
+            async def run(self, publish):
+                while not self.closed:
+                    await publish({"type": "session_snapshot", "armed": False})
+                    await asyncio.sleep(0.01)
+
+            def render_jpeg(self, role=None, *, expected_source=None):
+                return b"fake-jpeg"
+
+            def close(self):
+                self.closed = True
+
+        runtime = FakeRuntime()
+        app = create_app(runtime, port=8765)
+        origin = "http://127.0.0.1:8765"
+        with TestClient(app, base_url=origin) as client:
+            page = client.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('id="global-resolution-select"', page.text)
+            self.assertIn('id="wrist-resolution-select"', page.text)
+            self.assertNotIn('id="camera-catalog"', page.text)
+            app_js = client.get("/app.js").text
+            styles_css = client.get("/styles.css").text
+            self.assertNotIn("window.confirm(", app_js)
+            self.assertNotIn("Type ARM SO101", app_js)
+            self.assertIn('send({ type: "arm", confirmed: true })', app_js)
+            self.assertIn('id="move-home"', page.text)
+            self.assertIn('id="move-partial-home"', page.text)
+            self.assertIn('id="move-fold"', page.text)
+            self.assertIn('id="control-roll-card"', page.text)
+            self.assertIn('id="keyboard-control-panel"', page.text)
+            self.assertIn("hold Shift = maximum", page.text)
+            self.assertIn("[ / \\ / ] fixed views", page.text)
+            self.assertNotIn('id="wrist-roll-minus-card"', page.text)
+            self.assertIn(".health-overloaded, .health-stalled", styles_css)
+            self.assertIn("color: #fff7f7", styles_css)
+            self.assertIn('event.code === "KeyH"', app_js)
+            self.assertIn('held.has("ShiftLeft")', app_js)
+            self.assertIn('sequenced("heartbeat", { focus: visible, visible })', app_js)
+            self.assertNotIn("document.hasFocus()", app_js)
+            self.assertIn('{ capture: true }', app_js)
+            self.assertIn('type: "request_transition"', app_js)
+            self.assertIn('oneClickTransition, confirmed: true', app_js)
+            self.assertNotIn("MOVE WRIST ROLL", app_js)
+            self.assertNotIn('id="control-deadman"', page.text)
+            self.assertNotIn("Left Shift = deadman", page.text)
+            self.assertIn("state.profile_boosted", app_js)
+            self.assertIn("(Shift max)", app_js)
+            self.assertNotIn('CONNECTED · HEALTH UNVALIDATED', app_js)
+            self.assertIn('effectiveState === "NORMAL" ? "CONNECTED"', app_js)
+            self.assertIn('rawMetric("Position"', app_js)
+            self.assertIn('textMetric("Torque"', app_js)
+            self.assertIn('" mA"', app_js)
+            self.assertIn('" V"', app_js)
+            self.assertIn('message.type === "protocol_error"', app_js)
+            self.assertIn('!state.input_fresh', app_js)
+            self.assertIn('type: "reconfigure_camera"', app_js)
+            self.assertIn('id="global-camera-controls"', page.text)
+            self.assertIn('id="wrist-camera-controls"', page.text)
+            self.assertNotIn("Named actuator status", page.text)
+            self.assertNotIn('<dt>Mode</dt>', page.text)
+            self.assertNotIn('id="xyz"', page.text)
+            self.assertNotIn('id="jaw"', page.text)
+            self.assertIn('id="toggle-position"', page.text)
+            self.assertIn('id="health-strip"', page.text)
+            self.assertIn('Jog speed profile', page.text)
+            self.assertIn(' units`', app_js)
+            self.assertIn("height: 52px", styles_css)
+            self.assertIn("overflow-y: auto", styles_css)
+            self.assertIn("scrollbar-gutter: stable", styles_css)
+            self.assertIn("global_camera_resolution", app_js)
+            self.assertIn("wrist_camera_resolution", app_js)
+            self.assertEqual(client.get("/?ignored=1").status_code, 200)
+            self.assertEqual(client.get("/sim-frame.jpg").status_code, 200)
+            self.assertEqual(
+                client.get(
+                    "/sim-frame.jpg", params={"request_token": ""}
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.get("/camera-frame/global.jpg").status_code, 200
+            )
+            selected_frame = client.get(
+                "/camera-frame/global.jpg",
+                params={"source": "opencv-2"},
+            )
+            self.assertEqual(selected_frame.status_code, 200)
+            self.assertEqual(
+                selected_frame.headers["x-so101-camera-source"],
+                "opencv-2",
+            )
+            self.assertEqual(
+                client.get("/camera-frame/other.jpg").status_code, 404
+            )
+            self.assertEqual(
+                client.get("/camera-preview/opencv-2.jpg").status_code,
+                404,
+            )
+            with client.websocket_connect(
+                "/ws", headers={"origin": origin}
+            ) as control:
+                self.assertEqual(control.receive_json()["role"], "control")
+                with client.websocket_connect(
+                    "/ws", headers={"origin": origin}
+                ) as observer:
+                    self.assertEqual(observer.receive_json()["role"], "observer")
+                    observer.send_json({"type": "take_control"})
+                    while True:
+                        message = observer.receive_json()
+                        if message.get("type") == "client_role":
+                            break
+                    self.assertEqual(message["role"], "control")
+                    while True:
+                        message = control.receive_json()
+                        if message.get("type") == "client_role":
+                            break
+                    self.assertEqual(message["role"], "observer")
+                    self.assertEqual(runtime.control_client_id is not None, True)
+                    observer.send_json({"type": "test_failure"})
+                    while True:
+                        message = observer.receive_json()
+                        if message.get("type") == "control_error":
+                            break
+                    observer.send_json({"type": "test_failure"})
+                    while True:
+                        message = observer.receive_json()
+                        if message.get("type") == "control_error":
+                            break
+        self.assertTrue(runtime.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

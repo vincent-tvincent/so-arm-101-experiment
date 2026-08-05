@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "so101-motion"
+version = "0.1.0"
+description = "LeRobot-backed Cartesian planning and execution for the SO-101"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "lerobot>=0.6.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+simulation = ["mujoco>=3.0"]
+interactive-ui = ["fastapi>=0.115", "uvicorn>=0.30", "websockets>=12"]
+
+[project.scripts]
+so101-interactive-sim = "so101_motion.interactive.server:main"
+so101-interactive-physical = "so101_motion.interactive.physical_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"so101_motion.interactive" = ["web/*.html", "web/*.js", "web/*.css"]

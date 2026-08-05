@@ -1,0 +1,81 @@
+{
+  "comparison_epsilon_deg": 1e-06,
+  "contact_downward_elevation_deg": 38.59302266170864,
+  "contact_ee_position_in_reference_m": [
+    -0.17104865010628045,
+    -0.008079924917488067,
+    0.020385576558282312
+  ],
+  "contact_joint_positions_deg": {
+    "elbow_flex": 95.78021978021978,
+    "gripper": 3.3607681755829906,
+    "shoulder_lift": -105.31868131868131,
+    "shoulder_pan": -2.5494505494505493,
+    "wrist_flex": 48.13186813186813,
+    "wrist_roll": 91.12087912087912
+  },
+  "contact_tool_direction_in_reference": [
+    -0.7815963674334223,
+    9.192274180440378e-06,
+    0.6237845127368752
+  ],
+  "down_axis_in_reference": [
+    1.1803598470337433e-07,
+    -2.6509632773203193e-06,
+    0.9999999999964793
+  ],
+  "metadata": {
+    "capture_method": "LeRobot low-level read-only bus; all six Torque_Enable registers were 0 before and after, and no torque, target, or configuration write was sent.",
+    "contact_description": "Official wrist camera touches the rotating base-joint assembly; rotating the end effector farther downward can break the camera.",
+    "safe_symmetric_pose_capture_method": "LeRobot low-level read-only bus; all six Torque_Enable registers were 0 before and after, and no torque, target, or configuration write was sent.",
+    "safe_symmetric_pose_joint_positions_deg": {
+      "elbow_flex": 96.04395604395604,
+      "gripper": 3.3607681755829906,
+      "shoulder_lift": -101.01098901098901,
+      "shoulder_pan": 3.5164835164835164,
+      "wrist_flex": 72.04395604395604,
+      "wrist_roll": 35.56043956043956
+    },
+    "first_danger_edge_validation_capture_method": "LeRobot low-level read-only bus after the operator rotated from the second mechanical edge back to the previous danger edge; all six Torque_Enable registers were 0 before and after, and no torque, target, or configuration write was sent.",
+    "first_danger_edge_validation_joint_positions_deg": {
+      "elbow_flex": 94.63736263736264,
+      "gripper": 3.3607681755829906,
+      "shoulder_lift": -105.4065934065934,
+      "shoulder_pan": -0.26373626373626374,
+      "wrist_flex": 75.12087912087912,
+      "wrist_roll": 35.032967032967036
+    },
+    "second_danger_edge_capture_method": "LeRobot low-level read-only bus; all six Torque_Enable registers were 0 before and after, and no torque, target, or configuration write was sent.",
+    "second_danger_edge_joint_positions_deg": {
+      "elbow_flex": 94.1978021978022,
+      "gripper": 3.3607681755829906,
+      "shoulder_lift": -105.4065934065934,
+      "shoulder_pan": 0.6153846153846154,
+      "wrist_flex": 77.23076923076923,
+      "wrist_roll": 151.6043956043956
+    },
+    "source_port": "/dev/cu.usbmodem5B610368921",
+    "wrist_roll_gate_description": "Apply the localized position/downward limit only when wrist roll lies on the shorter measured arc between the two operator-designated mechanical danger edges."
+  },
+  "minimum_additional_downward_deg": 0.0,
+  "minimum_dangerous_wrist_roll_deviation_deg": null,
+  "dangerous_wrist_roll_endpoint_a_deg": 35.032967032967036,
+  "dangerous_wrist_roll_endpoint_b_deg": 151.6043956043956,
+  "motor_calibration_sha256": "c816f1bbaa8122bb40475699f5a74724fbe8cce65634f02d14b5e8e0e4265814",
+  "position_radius_m": 0.03,
+  "recorded_at": "2026-07-28",
+  "reference_frame_name": "shoulder_link",
+  "robot_id": "waveshare_follower",
+  "safe_wrist_roll_center_deg": null,
+  "schema_version": 1,
+  "segment_check": {
+    "max_joint_step_deg": 0.25
+  },
+  "target_frame_name": "gripper_frame_link",
+  "tool_axis_ee": [
+    0.0,
+    0.0,
+    1.0
+  ],
+  "urdf_sha256": "3a65d2d35e68a8d2f0c2cc176d19b884506543c93ba72980145b80abe276022c"
+}

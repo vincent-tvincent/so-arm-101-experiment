@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SO-101 Interactive Control</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <p id="backend-label" class="eyebrow">SO-101 / connecting</p>
+        <h1>Interactive Cartesian control</h1>
+      </div>
+      <div class="header-actions">
+        <span id="role" class="pill">Connecting</span>
+        <span id="heartbeat" class="pill warn">Input stale</span>
+        <button id="take-control" type="button" class="secondary" hidden>Take control</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="camera-grid">
+        <article class="panel viewport-panel">
+          <div class="panel-title">
+            <h2 id="primary-camera-title">Model / global view</h2>
+            <span id="primary-camera-note">Waiting for backend</span>
+          </div>
+          <img id="sim-frame" alt="SO-101 global camera" />
+          <div id="global-camera-controls" class="camera-role-controls" hidden>
+            <label>Source<select id="global-camera-select"></select></label>
+            <label>Resolution<select id="global-resolution-select"></select></label>
+            <button id="global-camera-apply" type="button">Connect global camera</button>
+          </div>
+        </article>
+        <article class="panel viewport-panel">
+          <div class="panel-title"><h2>Wrist camera</h2><span id="wrist-camera-note">Waiting for backend</span></div>
+          <img id="wrist-frame" alt="SO-101 wrist camera" />
+          <div id="wrist-camera-controls" class="camera-role-controls" hidden>
+            <label>Source<select id="wrist-camera-select"></select></label>
+            <label>Resolution<select id="wrist-resolution-select"></select></label>
+            <button id="wrist-camera-apply" type="button">Connect wrist camera</button>
+          </div>
+        </article>
+      </section>
+
+      <section class="status-grid">
+        <article class="panel state-panel">
+          <div class="panel-title controller-title">
+            <div><h2>Controller and actuators</h2><span id="armed">Disarmed</span></div>
+            <div class="controller-actions">
+              <button id="arm" type="button">Enable torque</button>
+              <button id="disarm" type="button" class="secondary">Disable torque</button>
+              <button id="move-home" type="button">Move to home</button>
+              <button id="move-partial-home" type="button" class="secondary">Partial home (keep wrist/jaw)</button>
+              <button id="move-fold" type="button" class="secondary">Move to fold</button>
+            </div>
+          </div>
+          <div id="health-strip" class="health-strip"></div>
+          <p id="decision" class="decision">No command yet.</p>
+        </article>
+
+        <article id="keyboard-control-panel" class="panel key-panel" tabindex="0" aria-label="Keyboard robot control">
+          <div class="panel-title"><h2>Focused keyboard control</h2><span>Active while this control tab is visible</span></div>
+          <div class="keys" id="keys">
+            <kbd data-codes="KeyW KeyS"><span>X position <b id="control-x">—</b></span><small>W / S · +X / −X</small></kbd>
+            <kbd data-codes="KeyA KeyD"><span>Y position <b id="control-y">—</b></span><small>A / D · +Y / −Y</small></kbd>
+            <kbd data-codes="KeyQ KeyE"><span>Z position <b id="control-z">—</b></span><small>Q / E · +Z / −Z</small></kbd>
+            <kbd id="control-elevation-card" data-codes="KeyI KeyK"><span>Elevation <b id="control-elevation">—</b></span><small>I / K · up / down</small></kbd>
+            <kbd id="control-roll-card" data-codes="KeyJ KeyL BracketLeft Backslash BracketRight"><span>Wrist roll <b id="control-roll">—</b></span><small><span id="roll-jog-hint">J / L · − / +</span> · [ / \ / ] fixed views</small></kbd>
+            <kbd data-codes="KeyU KeyO"><span>Jaw opening <b id="control-jaw">—</b></span><small>U / O · close / open</small></kbd>
+            <kbd id="toggle-position" class="toggle-control" data-codes="KeyM"><span>Position only <b>OFF</b></span><small>M · toggle</small></kbd>
+            <kbd id="toggle-down" class="toggle-control" data-codes="KeyR"><span>Downward lock <b>OFF</b></span><small>R · toggle</small></kbd>
+            <kbd id="toggle-camera" class="toggle-control" data-codes="KeyT"><span>Camera-plane lock <b>OFF</b></span><small>T · toggle</small></kbd>
+            <kbd id="control-speed" data-codes="Digit1 Digit2 Digit3 ShiftLeft"><span>Jog speed profile <b>—</b></span><small>1 / 2 / 3 · hold Shift = maximum</small></kbd>
+            <kbd data-codes="Escape"><span>Stop motion <b>READY</b></span><small>Esc · abort</small></kbd>
+          </div>
+          <p class="key-help"><strong>[ / \ / ]</strong> fixed wrist views · <strong>H</strong> partial home · <strong>Shift+H</strong> full home · <strong>Ctrl+F</strong> fold</p>
+          <p class="key-help muted"><strong>Space</strong> critical point · <strong>G</strong> generate · <strong>↑/↓</strong> select · <strong>V</strong> replay simulation</p>
+        </article>
+      </section>
+
+      <section class="panel workflow-panel">
+        <div class="panel-title"><h2>VLA episode and trajectories</h2><span id="workflow-status">Waiting</span></div>
+        <div class="workflow-body">
+          <div class="marker-options">
+            <label>Next marker
+              <select id="marker-kind">
+                <option>transit</option><option>pre_grasp</option><option>grasp_contact</option>
+                <option>closed</option><option>lift</option><option>place</option><option>released</option>
+              </select>
+            </label>
+            <label>Exactness<select id="marker-exactness"><option>HARD</option><option>SOFT</option></select></label>
+          </div>
+          <div><b id="critical-count">0</b><small>critical points</small></div>
+          <div><b id="candidate-count">0</b><small>accepted candidates</small></div>
+          <div><b id="selected-candidate">—</b><small>selected trajectory</small></div>
+          <div class="replay-action"><button id="replay-physical" type="button" disabled>Replay physical</button><small>Requires simulation pass, start match, safety preflight, and typed confirmation.</small></div>
+          <p>Physical recording uses LeRobot image/state/action packing plus the synchronized controller sidecar. Every real replay remains individually typed-confirmed.</p>
+        </div>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

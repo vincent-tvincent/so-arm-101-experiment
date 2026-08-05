@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from so101_motion.kinematics import IKOptions, IKPlanningError, SO101MotionPlanner
+from so101_motion.models import CartesianTarget, MotionLimits
+
+
+WORKSPACE = Path(__file__).resolve().parents[2]
+URDF = WORKSPACE / "SO-ARM100/Simulation/SO101/so101_new_calib.urdf"
+START_JOINTS = np.array([0.0, -50.0, 65.0, 0.0, 0.0])
+START_GRIPPER = 3.0
+
+
+class SO101MotionPlannerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.planner = SO101MotionPlanner(URDF)
+        cls.start_pose = cls.planner.forward(
+            np.concatenate([START_JOINTS, [START_GRIPPER]])
+        )
+
+    def test_forward_uses_expected_xyz_transform(self) -> None:
+        pose = self.planner.forward(START_JOINTS)
+        self.assertEqual(pose.shape, (4, 4))
+        np.testing.assert_allclose(pose[3], [0.0, 0.0, 0.0, 1.0])
+        self.assertTrue(np.all(np.isfinite(pose)))
+
+    def test_end_effector_pose_relative_to_rotating_base_joint_is_pan_invariant(
+        self,
+    ) -> None:
+        first = START_JOINTS.copy()
+        rotated = START_JOINTS.copy()
+        rotated[0] = 45.0
+
+        relative_first = self.planner.forward_relative_to(
+            first,
+            "shoulder_link",
+        )
+        relative_rotated = self.planner.forward_relative_to(
+            rotated,
+            "shoulder_link",
+        )
+
+        np.testing.assert_allclose(
+            relative_rotated,
+            relative_first,
+            atol=1e-9,
+        )
+        self.assertFalse(
+            np.allclose(
+                self.planner.forward(rotated),
+                self.planner.forward(first),
+            )
+        )
+
+    def test_plan_to_returns_timed_lerobot_actions(self) -> None:
+        target_xyz = self.start_pose[:3, 3] + np.array([0.005, 0.0, 0.0])
+        plan = self.planner.plan_to(
+            target_xyz,
+            start_joint_positions_deg=START_JOINTS,
+            start_gripper_position=START_GRIPPER,
+            limits=MotionLimits(
+                control_rate_hz=20.0,
+                max_joint_speed_deg_s=15.0,
+                max_joint_acceleration_deg_s2=30.0,
+            ),
+            ik_options=IKOptions(max_joint_travel_deg=15.0),
+        )
+
+        self.assertGreater(plan.duration_s, 0.0)
+        self.assertLessEqual(plan.final_position_error_m, 0.0005)
+        self.assertEqual(
+            set(plan.final_sample.to_lerobot_action()),
+            {
+                "shoulder_pan.pos",
+                "shoulder_lift.pos",
+                "elbow_flex.pos",
+                "wrist_flex.pos",
+                "wrist_roll.pos",
+                "gripper.pos",
+            },
+        )
+        self.assertEqual(
+            plan.metadata["kinematics_backend"],
+            "lerobot.model.RobotKinematics",
+        )
+
+    def test_plan_path_solves_each_xyz_in_order(self) -> None:
+        origin = self.start_pose[:3, 3]
+        targets = [
+            CartesianTarget(
+                position_m=tuple(origin + np.array([0.004, 0.0, 0.0])),
+                name="x",
+            ),
+            CartesianTarget(
+                position_m=tuple(origin + np.array([0.004, 0.004, 0.0])),
+                name="xy",
+                hold_s=0.1,
+            ),
+        ]
+        plan = self.planner.plan_path(
+            targets,
+            start_joint_positions_deg=START_JOINTS,
+            start_gripper_position=START_GRIPPER,
+            ik_options=IKOptions(max_joint_travel_deg=15.0),
+        )
+
+        self.assertEqual(
+            [waypoint.target.name for waypoint in plan.waypoints],
+            ["x", "xy"],
+        )
+        self.assertTrue(all(waypoint.converged for waypoint in plan.waypoints))
+        self.assertTrue(
+            all(
+                waypoint.position_error_m <= 0.0005
+                for waypoint in plan.waypoints
+            )
+        )
+
+    def test_cartesian_plan_rejects_out_of_model_start_by_default(self) -> None:
+        folded = np.array([0.09, -105.23, 95.96, 73.98, 0.22])
+        folded_pose = self.planner.forward(
+            np.concatenate([folded, [START_GRIPPER]])
+        )
+        with self.assertRaisesRegex(
+            IKPlanningError,
+            "outside the URDF joint limits",
+        ):
+            self.planner.plan_to(
+                folded_pose[:3, 3] + np.array([0.0, 0.0, 0.001]),
+                start_joint_positions_deg=folded,
+                start_gripper_position=START_GRIPPER,
+            )
+
+    def test_unreachable_target_raises(self) -> None:
+        with self.assertRaisesRegex(IKPlanningError, "did not converge"):
+            self.planner.plan_to(
+                (5.0, 5.0, 5.0),
+                start_joint_positions_deg=START_JOINTS,
+                start_gripper_position=START_GRIPPER,
+                ik_options=IKOptions(max_iterations=5),
+            )
+
+    def test_orientation_target_requires_nonzero_weight(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "orientation_weight",
+        ):
+            self.planner.plan_to(
+                self.start_pose[:3, 3],
+                start_joint_positions_deg=START_JOINTS,
+                start_gripper_position=START_GRIPPER,
+                orientation_rotvec_rad=(0.0, 0.0, 0.0),
+            )
+
+    def test_named_hardware_observation_can_seed_planning_directly(self) -> None:
+        observation = {
+            name: float(value)
+            for name, value in zip(
+                (
+                    "shoulder_pan",
+                    "shoulder_lift",
+                    "elbow_flex",
+                    "wrist_flex",
+                    "wrist_roll",
+                ),
+                START_JOINTS,
+                strict=True,
+            )
+        }
+        observation["gripper"] = START_GRIPPER
+        plan = self.planner.plan_to(
+            self.start_pose[:3, 3] + np.array([0.0, 0.001, 0.0]),
+            start_joint_positions_deg=observation,
+            ik_options=IKOptions(max_joint_travel_deg=5.0),
+        )
+
+        self.assertEqual(
+            plan.samples[0].gripper_position,
+            START_GRIPPER,
+        )
+        np.testing.assert_allclose(
+            self.planner.forward(observation),
+            self.start_pose,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
