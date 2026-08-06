@@ -2,7 +2,12 @@
 
 Status: software implementation complete; physical calibration/acceptance pending
 
-Last updated: 2026-08-04
+Last updated: 2026-08-06
+
+Current scope update, August 6, 2026: camera-plane and straight-down
+alignment/locking were removed from the interactive dashboard, input router,
+and session transition coordinators. Their lower-level types and algorithms
+remain compatibility details only; they are not exposed operator controls.
 
 Target workspace: the outer `so-arm` repository; do not modify the ignored
 `lerobot/` repository for this feature.
@@ -14,7 +19,7 @@ The implementation now exists under
 
 - frozen interaction targets, intents, decisions, modes, and reason codes;
 - visible-control-tab key state, heartbeat/visibility clearing,
-  diagonal normalization, and the requested WASDQE/IJKL/UO mappings;
+  diagonal normalization, and the current H/J/K/L, D/F, U/I, S/G, and `[`/`]` mappings;
 - the model-derived tool/gripper frame transform, semantic elevation/roll
   math, and camera-plane residual/free-yaw math;
 - LeRobot-backed position-only, elevation/roll, straight-down-locked, and
@@ -113,7 +118,7 @@ calibration/model.
 
 ### 2.3 Jaw control is continuous, not binary
 
-`U` moves in the closing direction and `O` moves in the opening direction for
+`[` moves in the closing direction and `]` moves in the opening direction for
 as long as the key is held. The commanded jaw position is continuously
 integrated and bounded. Pressing both produces zero jaw velocity.
 
@@ -163,13 +168,11 @@ the permitted TCP/joint region, wrist-roll/cable bounds, entry conditions, and
 supervised swept-path evidence. Without that artifact, camera-plane alignment
 and lock remain simulation-only even when `T_GK` is known.
 
-### 2.6 Alignment and locking are separate deliberate actions
+### 2.6 Downward alignment and locking
 
-`P` makes the gripper straight down; `R` then enables/disables its lock. `C`
-makes the camera plane parallel; `T` then enables/disables its lock. Alignment
-does not automatically lock. This is the interpretation of “if the lock is
-enabled”: it lets the operator inspect the aligned pose before committing to a
-constraint that only its matching toggle can release.
+`R` aligns the gripper straight down and enables its lock on arrival; pressing
+`R` again disables it. `P` performs only the alignment. Camera-plane controls
+are no longer part of the interactive application.
 
 ## 3. Existing functionality to reuse
 
@@ -544,29 +547,26 @@ which browser may provide input.
 
 | Input | Effect |
 |---|---|
-| `W/S` | forward/backward TCP translation |
-| `A/D` | left/right TCP translation |
-| `Q/E` | up/down TCP translation |
-| `I/K` | increase/decrease gripper elevation |
-| `J/L` | decrease/increase roll around the tool approach axis |
-| `U` | continuously close the jaw |
-| `O` | continuously open the jaw |
-| `1/2/3` | fine/normal/coarse jog profile |
-| hold `Left Shift` | temporarily use the coarse/max jog profile; restore the selected 1/2/3 profile on release |
-| `M` | toggle position-only IK, unless an orientation lock is active |
-| `P` | smoothly point straight down at the current XYZ; do not lock automatically |
-| `R` | enable down lock when measured straight down, or disable it when locked |
-| `C` | smoothly make the wrist-camera image plane parallel to world XY at the current XYZ; do not lock automatically |
-| `T` | enable camera-plane lock when measured parallel, or disable it when locked |
-| `[` | move wrist roll to the session startup reference minus 90 degrees; absolute one-shot target, no lock |
-| `\` | restore the session startup wrist-roll reference; absolute one-shot target, no lock |
-| `]` | move wrist roll to the session startup reference plus 90 degrees; absolute one-shot target, no lock |
-| `H` | home base/shoulder/elbow/wrist-flex while preserving current wrist roll and jaw |
-| `Shift+H` | request the verified full-home trajectory |
-| `Ctrl+F` | request the verified fold trajectory |
-| `Space` | mark a critical controller event and associate it with a fresh dataset-clock frame |
+| `J/K` | decrease/increase world X |
+| `H/L` | increase/decrease world Y |
+| `D/F` | increase/decrease world Z |
+| `U/I` | increase/decrease gripper elevation |
+| `S/G` | increase/decrease wrist roll |
+| `[` | continuously close the jaw |
+| `]` | continuously open the jaw |
+| `1/2/3/4/5` | fine/normal/coarse/fast/maximum jog profile; level 3 is the default |
+| hold `Left Shift` | temporarily use level 5; restore the selected 1/2/3/4/5 profile on release |
+| `Tab` | toggle position-only IK |
+| `R` | move wrist roll to the Home reference minus 90 degrees; absolute one-shot target, no lock |
+| `E` | move wrist roll to the Home reference plus 90 degrees; absolute one-shot target, no lock |
+| `T` | restore the Home wrist-roll reference; absolute one-shot target, no lock |
+| `Space` | home base/shoulder/elbow/wrist-flex while preserving current wrist roll and jaw |
+| `N` | request the verified full-home trajectory |
+| `Enter` | explicitly toggle torque enable/disable |
+| `M` | request the verified fold trajectory |
+| `X` | mark a critical controller event and associate it with a fresh dataset-clock frame |
 | `Backspace` | remove the most recent uncommitted critical point |
-| `G` | generate the configured finite trajectory set |
+| `B` | generate the configured finite trajectory set |
 | `Up/Down Arrow` | select the previous/next trajectory candidate |
 | `V` | replay the selected candidate in simulation |
 | `Right Arrow` | finish and save the current episode |
@@ -594,93 +594,42 @@ versioned profile and require new validation before raising them.
 
 ## 7. Orientation modes and lock state machine
 
-Use exactly four mutually exclusive modes. The two lock modes cannot be active
-at the same time.
+The operator-facing application exposes `ELEVATION_ROLL` and `POSITION_ONLY`.
+Legacy lock-mode schemas remain loadable for backward compatibility but have
+no keyboard or session transition entry point.
 
 ### 7.1 `ELEVATION_ROLL`
 
-- WASDQE modifies position.
-- I/K modifies `alpha`.
-- J/L modifies `rho`.
-- U/O modifies jaw position independently.
+- H/J/K/L and D/F modify world XYZ position.
+- U/I modifies `alpha`.
+- S/G modifies `rho`.
+- `[`/`]` modifies jaw position independently.
 - The semantic IK adapter searches the free azimuth.
 - An unreachable translation does not relax orientation automatically.
-- `P` and `C` may request a validated orientation transition; after a
-  successful unlocked transition, latch its measured tool orientation here.
 
 ### 7.2 `POSITION_ONLY`
 
-- WASDQE modifies position.
+- H/J/K/L and D/F modify world XYZ position.
 - IK receives no orientation target and uses zero orientation weight.
-- I/J/K/L are ignored with a short status message.
-- U/O remains active.
+- U/I/S/G are ignored with a short status message.
+- `[`/`]` remains active.
 - On exit, FK the measured joints and latch the resulting `alpha`, `rho`, and
   azimuth before accepting new orientation input. This prevents a snap back to
   a stale orientation.
 
-### 7.3 `STRAIGHT_DOWN_LOCKED`
+### 7.3 Removed straight-down mode
 
-Entry is a two-stage operation:
+The former `STRAIGHT_DOWN_LOCKED` operator mode and align/lock shortcuts are
+not exposed by the current application. Lower-level schemas remain readable
+for older recordings, but the input router and both session transition
+coordinators cannot start straight-down alignment or locking.
 
-1. `P` requests a smooth, same-XYZ transition to `z_T=-z_W`. If it is
-   unreachable or violates camera safety, reject it without translating the
-   TCP.
-2. Once measured elevation is inside the configured down tolerance, `R` saves
-   the measured world heading of `x_T`:
+### 7.4 Removed camera-plane mode
 
-   \[
-   \gamma=\operatorname{atan2}(x_{T,y},x_{T,x}).
-   \]
-
-The locked tool basis is:
-
-\[
-z_T=-z_W,\qquad x_T=[\cos\gamma,\sin\gamma,0]^T,
-\qquad y_T=z_T\times x_T.
-\]
-
-- WASDQE and U/O remain active.
-- The complete world orientation stays fixed as the base joint turns.
-- I/J/K/L, `M`, `P`, `C`, `T`, all three wrist-view shortcuts, partial/full
-  home, and fold are rejected with
-  `DOWN LOCK ACTIVE`.
-- Only `R` exits this orientation lock. A delivered `Escape` requests software
-  abort but does not silently switch the orientation mode.
-
-Lock the world orientation, not the numeric `wrist_roll` motor angle. Holding
-only that motor angle would let shoulder pan rotate the gripper in world space.
-
-### 7.4 `CAMERA_PLANE_LOCKED`
-
-Entry mirrors the down lock but constrains only the physical camera plane:
-
-1. `C` requests a smooth, same-TCP-XYZ transition whose calibrated wrist-camera
-   optical normal is on the configured world-Z branch. In the normal setup this
-   means the camera looks down and its image plane is parallel to world XY. If
-   the camera extrinsic is missing, the pose is unreachable, or the path is
-   unsafe, reject it without moving XYZ.
-2. Once the measured camera-plane error is within tolerance, `T` records the
-   current signed normal branch `sigma` and enters the lock.
-
-While locked:
-
-- WASDQE and U/O remain active.
-- IK enforces `n_W = sigma z_W` but treats rotation around `n_W` as free.
-- The solver searches in-plane yaw and chooses a continuous, reachable joint
-  solution; it must not preserve a camera yaw at the cost of unnecessary
-  reachability loss.
-- I/J/K/L, `M`, `P`, `R`, `C`, all three wrist-view shortcuts, partial/full
-  home, and fold are rejected with
-  `CAMERA PLANE LOCK ACTIVE`.
-- Only `T` exits this orientation lock. On exit, FK the measured gripper pose,
-  latch its tool elevation/roll/azimuth, and return to `ELEVATION_ROLL` without
-  a jump.
-- A delivered `Escape` still requests software abort and is never ignored
-  because of a lock.
-
-Do not save a world camera yaw in this lock. The invariant is plane
-parallelism plus signed look direction only. Validate it from the calibrated
-`R_GK` and achieved FK after every IK result.
+The former `CAMERA_PLANE_LOCKED` operator mode and C/T shortcuts are not
+exposed by the current application. Lower-level schemas remain readable so
+older recordings and artifacts do not become invalid, but the input router and
+session transition coordinators cannot start camera-plane alignment or locking.
 
 ## 8. Live control algorithm
 
@@ -735,7 +684,7 @@ At every live tick:
 4. Integrate a **provisional user-desired** position, semantic orientation, and
    jaw target from the latest accepted achievable pose using actual `dt`. Keep
    this desired intent separate for UI/recording.
-5. If only U/O changed, retain the accepted arm target, skip arm IK entirely,
+5. If only `[`/`]` changed, retain the accepted arm target, skip arm IK entirely,
    and run only jaw limiting/safety before a gripper-only sparse dispatch. An
    IK delay/failure must never block otherwise valid jaw-only input. A mixed
    arm+jaw chord remains one atomic transaction: reject both if either part is
@@ -760,7 +709,7 @@ At every live tick:
    limits. Shrink and re-solve until the whole chord stays within configured
    lock tolerance; if no safe nonzero step exists, reject it.
 10. Build one sparse synchronized LeRobot packet containing every changed arm
-   joint. Include `gripper.pos` only when accepted U/O or replay changed its
+   joint. Include `gripper.pos` only when accepted `[`/`]` or replay changed its
    setpoint. This keeps coordinated arm updates while avoiding unnecessary jaw
    writes and torque-enable side effects.
 11. Submit the packet through `HardwareIOExecutor`. Treat `send_action()`'s
@@ -996,8 +945,8 @@ mode they also remain disabled until the approved camera/cable motion envelope
 matches.
 
 The three wrist-view shortcuts are joint-space transitions rather than IK
-orientation locks. At runtime startup, latch the measured `wrist_roll` once as
-`r_ref`. Their only permitted targets are the fixed absolute values
+orientation locks. Use the loaded Home preset's `wrist_roll` as `r_ref`; do not
+sample the arbitrary measured startup pose. Their only permitted targets are the fixed absolute values
 `r_ref-90 deg`, `r_ref`, and `r_ref+90 deg`; never derive a new target from the
 current roll, so repeated presses cannot accumulate offsets. Reject a target
 outside the URDF interval before constructing a plan. Generate the transition
@@ -1732,7 +1681,7 @@ envelopes so recorder and UI code do not branch on backend.
 - Build the FastAPI browser UI with one control lease, observer clients,
   simulated status, and camera placeholders.
 - Verify all keys, focus loss, both lock invariants, camera yaw freedom,
-  unreachable behavior, and continuous U/O jaw motion.
+  unreachable behavior, and continuous `[`/`]` jaw motion.
 
 ### Phase 2: physical observation and telemetry, no motion
 
@@ -1778,8 +1727,8 @@ envelopes so recorder and UI code do not branch on backend.
 
 ### 18.1 Unit tests
 
-- every key-down/up mapping, including Q-up and continuous U/O;
-- simultaneous U+O cancels and jaw never leaves bounds;
+- every key-down/up mapping, including J-up and continuous `[`/`]`;
+- simultaneous `[`+`]` cancels and jaw never leaves bounds;
 - WASD diagonal normalization and elapsed-time integration;
 - `R_GT` conversion, elevation/roll extraction/reconstruction, singularities;
 - `R_GK` conversion, plane-error calculation, signed normal branch, and camera
@@ -1803,7 +1752,7 @@ envelopes so recorder and UI code do not branch on backend.
 ### 18.2 Integration tests with fakes
 
 - fake planner succeeds/fails per direction; failed ticks call no driver write;
-- jaw-only U/O skips the unavailable/slow IK worker and dispatches only the
+- jaw-only `[`/`]` skips the unavailable/slow IK worker and dispatches only the
   gripper; a mixed invalid arm+jaw chord dispatches neither;
 - deliberately slow/non-cancelable IK returns late and its stale generation is
   discarded without a write;
@@ -1862,11 +1811,71 @@ envelopes so recorder and UI code do not branch on backend.
 8. Camera-plane level and lock only after `T_GK` **and** the camera/cable motion
    envelope are approved; verify the plane stays horizontal while in-plane
    rotation is free but wrist/cable bounds and branch hysteresis hold.
-9. U/O unloaded jaw motion; then supervised soft-object contact classification.
+9. `[`/`]` unloaded jaw motion; then supervised soft-object contact classification.
 10. One dense recording with critical points.
 11. One simulation-approved candidate replayed physically under supervision.
 
 Never test every generated candidate automatically on hardware.
+
+### 18.5 Physical Y-jog validation (2026-08-05)
+
+The current controller was validated on the Waveshare follower after restarting
+the physical server so it loaded the bounded Cartesian-step backoff.  The
+previously failing measured region was approximately `X=230 mm`, `Y=2 mm`,
+`Z=196 mm`; both `A` (+Y) and `D` (-Y) then produced accepted sparse setpoints.
+At that region the controller reported `OK` with a `0.500x` Cartesian IK step
+backoff instead of rejecting and retaining the entire coarse increment.
+
+A supervised elevated sweep reached approximately `Y=+156 mm` and
+`Y=-152 mm`.  The global and wrist views were monitored throughout, all six
+named actuators remained `NORMAL`, and no servo protection status was reported.
+The arm was returned through the preflighted full-Home transition and left at
+approximately `X=283 mm`, `Y=-2 mm`, `Z=119 mm` with torque enabled.  This is a
+specific hardware acceptance observation, not a claim that every X/Z/orientation
+combination can reach the same Y range.
+
+If a running dashboard still emits the older no-backoff rejection at this pose,
+restart that physical-server process from the project environment before
+changing IK parameters.  A source edit or passing offline test does not update
+an already-running Python process.
+
+### 18.6 Extreme-orientation XY and camera-I/O validation (2026-08-05)
+
+At the measured pose `shoulder_pan=6.15 deg`, `shoulder_lift=-61.71 deg`,
+`elbow_flex=57.19 deg`, `wrist_flex=72.75 deg`, and
+`wrist_roll=-152.04 deg`, an offline sweep reproduced the reported boundary:
+the elevation-and-roll-constrained IK could solve sub-millimetre positive X/Y
+steps but rejected the larger maximum-profile increment.  Maximum-speed
+Cartesian ticks may be 20 mm, so the bounded translation retry now continues
+through `0.5`, `0.25`, `0.125`, `0.0625`, `0.03125`, and `0.015625` of the
+requested tick.  Every retry still passes the same semantic-orientation,
+joint-limit, online-rate, and camera-boundary checks; the change only exposes a
+valid smaller step instead of falsely reporting that no motion is possible.
+
+A supervised physical check was performed from an elevated Home region rather
+than recreating the earlier approximately 65 mm tool height.  Positive X
+produced consecutive accepted sparse setpoints.  Positive Y advanced the
+measured tool position from approximately `Y=0.4 mm` to `Y=9.2 mm`; accepted
+ticks included both direct `OK` results and `OK` after `0.500x` Cartesian IK
+backoff.  The arm was then returned by the preflighted Home transition to
+approximately `X=280 mm`, `Y=3 mm`, `Z=112 mm`, with torque enabled and all six
+actuators reporting no protection fault.
+
+The same run exposed an independent control-path problem: repeated
+`OpenCVCamera(2)` read-thread failures could make synchronous camera recovery
+occupy the serialized follower-I/O executor long enough to time out motor
+observation and dispatch.  Automatic camera reconnect is now deferred while a
+motion lease is active.  The failed feed remains visibly marked and can be
+retried with that camera card's Apply button, while joint observation and arm
+commands continue without changing torque state.
+
+Later live diagnosis identified why source 2 repeatedly stopped. The macOS
+factory forced MJPG even though AVFoundation rejected it; the mounted camera
+then entered a 640x480 mode that produced only `status=False`. On Darwin the
+factory now leaves FOURCC unset and uses the camera's supported 1920x1080 mode.
+The corrected source-2 feed stayed fresh for more than 30 seconds and throughout
+the Fold transition, while the global source-1 feed, follower connection, and
+torque state remained intact.
 
 ## 19. Acceptance criteria
 
@@ -1874,7 +1883,7 @@ The feature is complete only when all of the following are demonstrated:
 
 - Holding each requested key produces the documented world/tool motion and
   releasing it stops further setpoint advance without relying on key repeat.
-- U/O provide gradual, reversible jaw-position control, not an open/closed
+- `[`/`]` provide gradual, reversible jaw-position control, not an open/closed
   toggle.
 - Position-only and elevation/roll modes switch without an orientation jump.
 - Straight-down world roll remains fixed through base rotation, and only the
@@ -1914,7 +1923,7 @@ These are empirical checks, not missing product decisions:
    envelope work.
 3. Build and approve a camera/cable physical motion envelope before hardware
    C/T; optical calibration alone is insufficient.
-4. Verify jaw open/close endpoints, U/O direction, and optional aperture mapping
+4. Verify jaw open/close endpoints, `[`/`]` direction, and optional aperture mapping
    with very small unloaded motions.
 5. Decode the exact Feetech `Status` semantics for the installed motor models
    and firmware; collect idle/normal telemetry before assigning overload

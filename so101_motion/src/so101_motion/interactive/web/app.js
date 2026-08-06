@@ -8,6 +8,12 @@
   let latest = null;
   let cameraCatalogSignature = "";
   const cameraSelectionDirty = new Set();
+  const wristViewTargetKeys = {
+    KeyR: "minus_90",
+    KeyE: "plus_90",
+    KeyT: "reference",
+  };
+  const controlledCodes = ["KeyB", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyR", "KeyS", "KeyT", "KeyU", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "BracketLeft", "BracketRight", "ShiftLeft", "KeyX", "Space", "Tab", "Enter", "Backspace", "KeyV", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Escape"];
 
   const el = (id) => document.getElementById(id);
   const keyboardPanel = el("keyboard-control-panel");
@@ -148,6 +154,24 @@
     return `<span><small>${label}</small><b>${value}</b></span>`;
   }
 
+  function wristViewTarget(state, code) {
+    const key = wristViewTargetKeys[code];
+    const target = key == null ? null : state?.wrist_roll_camera_targets_deg?.[key];
+    const limits = state?.wrist_roll_limits_deg;
+    if (target == null) return null;
+    const numericTarget = Number(target);
+    const valid = Array.isArray(limits) && limits.length === 2
+      ? numericTarget >= Number(limits[0]) && numericTarget <= Number(limits[1])
+      : true;
+    return { target: numericTarget, valid };
+  }
+
+  function formatWristView(state, code, label) {
+    const view = wristViewTarget(state, code);
+    if (view == null) return `${label} —`;
+    return `${label} ${view.target.toFixed(1)}°${view.valid ? "" : " unavailable"}`;
+  }
+
   function render(state) {
     const physical = state.backend === "physical";
     const physicalSetup = state.backend === "physical_setup";
@@ -158,15 +182,16 @@
     const positionOnly = mode === "position_only";
     const orientationIndependent = mode === "elevation_roll";
     el("backend-label").textContent = `SO-101 / ${state.backend}`;
-    el("arm").textContent = physical || physicalSetup ? "Enable torque" : "Arm simulation";
-    el("arm").disabled = role !== "control" || physicalSetup || !state.input_fresh;
+    const torqueLabel = physical || physicalSetup ? "Torque" : "Simulation";
+    el("arm").textContent = `${torqueLabel} ${state.armed ? "enabled" : "disabled"} · Enter`;
+    el("arm").classList.toggle("toggle-on", Boolean(state.armed));
+    el("arm").setAttribute("aria-pressed", state.armed ? "true" : "false");
+    el("arm").disabled = role !== "control" || physicalSetup || (!state.armed && !state.input_fresh);
     el("arm").title = !state.input_fresh
       ? "Focus this dashboard tab and wait for Input fresh"
       : role !== "control"
         ? "Use Take control in this tab first"
-        : "Enable follower torque";
-    el("disarm").disabled = role !== "control" || physicalSetup || !state.armed;
-    el("disarm").textContent = physical || physicalSetup ? "Disable torque" : "Disarm simulation";
+        : state.armed ? "Disable torque" : "Enable follower torque";
     const transitionActive = Boolean(state.active_transition);
     const presetNames = state.preset_names || [];
     for (const [buttonId, presetName] of [["move-home", "home"], ["move-partial-home", "home"], ["move-fold", "fold"]]) {
@@ -195,10 +220,18 @@
     el("control-y").textContent = xyz ? `${xyz[1].toFixed(1)} mm` : "—";
     el("control-z").textContent = xyz ? `${xyz[2].toFixed(1)} mm` : "—";
     el("control-elevation").textContent = state.elevation_deg == null ? "—" : `${state.elevation_deg.toFixed(1)}°`;
-    el("control-roll").textContent = state.tool_roll_deg == null ? "—" : `${state.tool_roll_deg.toFixed(1)}°`;
+    const measuredWristRoll = state.measured_joints?.wrist_roll;
+    el("control-roll").textContent = measuredWristRoll == null ? "—" : `${Number(measuredWristRoll).toFixed(1)}°`;
+    const gripperRoll = state.tool_roll_deg == null ? "—" : `${Number(state.tool_roll_deg).toFixed(1)}°`;
+    el("roll-jog-hint").textContent = "S / G · wrist roll + / −";
+    el("roll-view-hint").textContent = [
+      formatWristView(state, "KeyR", "R"),
+      formatWristView(state, "KeyE", "E"),
+      formatWristView(state, "KeyT", "T"),
+    ].join(" · ");
     el("control-jaw").textContent = state.jaw_position == null ? "—" : `${state.jaw_position.toFixed(2)} units`;
     el("control-speed").querySelector("b").textContent = state.profile_boosted
-      ? `${state.profile || "coarse"} (Shift max)`
+      ? `${state.profile || "maximum"} (Shift level 5)`
       : state.profile || "—";
     const activeKeys = state.active_keys || [];
     document.querySelectorAll("kbd[data-codes]").forEach((node) => {
@@ -210,8 +243,6 @@
     el("control-roll-card").setAttribute("aria-disabled", orientationLocked ? "true" : "false");
     el("roll-jog-hint").classList.toggle("disabled-hint", !orientationIndependent);
     setToggleCard("toggle-position", positionOnly, downLocked || cameraLocked);
-    setToggleCard("toggle-down", downLocked, cameraLocked);
-    setToggleCard("toggle-camera", cameraLocked, downLocked || !state.camera_extrinsic_loaded);
     const strip = el("health-strip");
     strip.replaceChildren();
     Object.entries(state.servo_health || {}).forEach(([jointName, health]) => {
@@ -247,12 +278,16 @@
       const globalCamera = assignedCamera(state, "global");
       const wristCamera = assignedCamera(state, "wrist");
       const cameraErrors = state.camera_errors || {};
-      el("primary-camera-note").textContent = roles.includes("global")
-        ? cameraLabel(globalCamera)
-        : cameraErrors.global || "Global feed unavailable — choose another source";
-      el("wrist-camera-note").textContent = roles.includes("wrist")
-        ? cameraLabel(wristCamera)
-        : cameraErrors.wrist || "Wrist feed unavailable — choose another source";
+      el("primary-camera-note").textContent = cameraErrors.global
+        ? `${cameraLabel(globalCamera)} · camera issue: ${cameraErrors.global}`
+        : roles.includes("global")
+          ? cameraLabel(globalCamera)
+          : "Global feed unavailable — choose another source";
+      el("wrist-camera-note").textContent = cameraErrors.wrist
+        ? `${cameraLabel(wristCamera)} · camera issue: ${cameraErrors.wrist}`
+        : roles.includes("wrist")
+          ? cameraLabel(wristCamera)
+          : "Wrist feed unavailable — choose another source";
       el("sim-frame").alt = `Global camera: ${cameraLabel(globalCamera)}`;
       el("wrist-frame").alt = `Wrist camera: ${cameraLabel(wristCamera)}`;
     } else if (physicalSetup) {
@@ -279,42 +314,51 @@
   };
 
   keyboardPanel.addEventListener("pointerdown", () => {
+    if (role !== "control") send({ type: "take_control" });
     keyboardPanel.focus({ preventScroll: true });
     sendActiveHeartbeat();
   });
 
   window.addEventListener("keydown", (event) => {
-    if (role !== "control" || event.repeat) return;
-    const controlled = ["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyI", "KeyK", "KeyJ", "KeyL", "KeyU", "KeyO", "Digit1", "Digit2", "Digit3", "KeyM", "KeyP", "KeyR", "KeyC", "KeyT", "BracketLeft", "Backslash", "BracketRight", "ShiftLeft", "ControlLeft", "KeyH", "KeyF", "Space", "Backspace", "KeyG", "KeyV", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Escape"];
-    if (!controlled.includes(event.code)) return;
+    if (event.repeat || !controlledCodes.includes(event.code)) return;
+    if (role !== "control") {
+      event.preventDefault();
+      send({ type: "take_control" });
+      el("decision").textContent = "INPUT_LEASE: control requested for this tab; press the key again";
+      return;
+    }
     event.preventDefault();
+    const requestedWristView = wristViewTarget(latest, event.code);
+    if (requestedWristView && !requestedWristView.valid) {
+      const limits = latest.wrist_roll_limits_deg;
+      el("decision").textContent = `JOINT_LIMIT: ${event.key || event.code} target ${requestedWristView.target.toFixed(1)}° is outside wrist-roll range [${Number(limits[0]).toFixed(1)}°, ${Number(limits[1]).toFixed(1)}°]`;
+      return;
+    }
     sendActiveHeartbeat();
     let directPresetRequest = false;
     if (latest?.backend === "physical") {
-      const typedTransition = {
-        KeyP: ["align_straight_down", "MOVE POINT DOWN"],
-        KeyC: ["align_camera_plane", "MOVE CAMERA LEVEL"],
-      }[event.code];
       const oneClickTransition = {
-        BracketLeft: "wrist_roll_reference_minus_90",
-        Backslash: "wrist_roll_reference",
-        BracketRight: "wrist_roll_reference_plus_90",
+        KeyR: "wrist_roll_reference_minus_90",
+        KeyE: "wrist_roll_reference_plus_90",
+        KeyT: "wrist_roll_reference",
       }[event.code];
-      if (event.code === "KeyH") {
-        const homeEvent = held.has("ShiftLeft") ? "request_home" : "request_home_preserve_wrist";
+      if (event.code === "Space" || event.code === "KeyN") {
+        const homeEvent = event.code === "KeyN" ? "request_home" : "request_home_preserve_wrist";
         send({ type: "request_transition", event: homeEvent, confirmed: true });
         directPresetRequest = true;
-      } else if (event.code === "KeyF" && held.has("ControlLeft")) {
+      } else if (event.code === "KeyM") {
         send({ type: "request_transition", event: "request_fold", confirmed: true });
         directPresetRequest = true;
       } else if (oneClickTransition) {
         send({ type: "authorize_transition", event: oneClickTransition, confirmed: true });
-      } else if (typedTransition) {
-        const confirmation = window.prompt(`Keep Shift held and type ${typedTransition[1]} to start this physical trajectory:`) || "";
-        send({ type: "authorize_transition", event: typedTransition[0], confirmation });
       }
     }
-    if (event.code === "Space") {
+    if (event.code === "Enter") {
+      clearKeys();
+      send({ type: latest?.armed ? "disarm" : "arm", confirmed: true });
+      directPresetRequest = true;
+    }
+    if (event.code === "KeyX") {
       send({
         type: "marker_options",
         semantic_kind: el("marker-kind").value,
@@ -341,13 +385,12 @@
 
   el("arm").addEventListener("click", () => {
     clearKeys();
-    send({ type: "arm", confirmed: true });
+    send({ type: latest?.armed ? "disarm" : "arm", confirmed: true });
   });
   el("take-control").addEventListener("click", () => {
     held.clear();
     send({ type: "take_control" });
   });
-  el("disarm").addEventListener("click", () => send({ type: "disarm" }));
   el("move-home").addEventListener("click", () => {
     clearKeys();
     send({ type: "request_transition", event: "request_home", confirmed: true });

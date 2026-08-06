@@ -10,6 +10,7 @@ from .physical_bootstrap import PhysicalRuntimeBootstrap
 from .physical_runtime import (
     CameraDeviceConfig,
     PhysicalRuntime,
+    default_camera_fourcc,
     make_official_follower_factory,
 )
 from .server import create_app
@@ -24,7 +25,7 @@ CAMERA_RESOLUTION_OPTIONS: tuple[dict[str, object], ...] = (
     {"key": "1920x1080", "label": "1920 x 1080", "width": 1920, "height": 1080},
     {"key": "2592x1944", "label": "2592 x 1944", "width": 2592, "height": 1944},
 )
-DEFAULT_CAMERA_RESOLUTIONS = {"global": "640x480", "wrist": "640x480"}
+DEFAULT_CAMERA_RESOLUTIONS = {"global": "640x360", "wrist": "640x480"}
 
 
 def _camera_catalog(
@@ -95,13 +96,21 @@ def _selected_device_config(
     )
     if resolution is None:
         raise ValueError(f"unknown camera resolution {selected_key!r}")
+    # The mounted 1e45:0209 wrist camera's verified 1920x1080 mode is 25 FPS.
+    # Requesting the shared 30 FPS default at that resolution can open
+    # successfully and then produce repeated status=False reads on AVFoundation.
+    effective_fps = (
+        min(int(verified_fps), 25)
+        if role == "wrist" and selected_key == "1920x1080"
+        else int(verified_fps)
+    )
     return CameraDeviceConfig(
         index=index,
         display_name=name,
         width=resolution["width"],
         height=resolution["height"],
-        fps=verified_fps,
-        fourcc="MJPG",
+        fps=effective_fps,
+        fourcc=default_camera_fourcc(),
     )
 
 

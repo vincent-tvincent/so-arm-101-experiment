@@ -60,6 +60,8 @@ class JogProfileName(str, Enum):
     FINE = "fine"
     NORMAL = "normal"
     COARSE = "coarse"
+    FAST = "fast"
+    MAXIMUM = "maximum"
 
 
 class DiscreteEvent(str, Enum):

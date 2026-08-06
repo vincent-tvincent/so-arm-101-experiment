@@ -27,9 +27,8 @@ from .semantic_ik import SemanticIKResolver
 from .transitions import (
     ActiveTransition,
     bounded_transition_return,
-    plan_camera_level_transition,
+    home_wrist_roll_reference_deg,
     plan_preset_transition,
-    plan_straight_down_transition,
     plan_wrist_roll_transition,
     transition_rejection_reason,
 )
@@ -48,6 +47,9 @@ START_POSE = {
     "wrist_roll": 0.0,
     "gripper": 3.36,
 }
+
+PRESET_MAX_SPEED_DEG_S = 30.0
+PRESET_MAX_ACCELERATION_DEG_S2 = 120.0
 
 
 class SimulationRuntime:
@@ -110,20 +112,19 @@ class SimulationRuntime:
             self.resolver,
             JointChordLimiter(
                 ARM_JOINT_NAMES,
-                max_speed=10.0,
-                max_acceleration=20.0,
+                max_speed=30.0,
+                max_acceleration=120.0,
             ),
             JawTargetIntegrator(
-                open_endpoint_units=0.0,
-                close_endpoint_units=100.0,
-                max_speed_units_s=20.0,
-                max_acceleration_units_s2=40.0,
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
+                max_speed_units_s=120.0,
+                max_acceleration_units_s2=240.0,
                 initial_position=initial_measured["gripper"],
             ),
             safety_validator=validate_segment,
         )
         self.controller.initialize(initial_measured)
-        self._wrist_roll_reference_deg = float(initial_measured["wrist_roll"])
         self.workflow = SessionWorkflow(
             limits=MotionLimits(
                 control_rate_hz=self.control_rate_hz,
@@ -165,7 +166,9 @@ class SimulationRuntime:
                 ),
                 verification_notes="Built-in simulation IK-ready home pose.",
             )
+        self._wrist_roll_reference_deg = home_wrist_roll_reference_deg(self.presets)
         self._active_transition: ActiveTransition | None = None
+        self._pending_lock_event: DiscreteEvent | None = None
         self._state_lock = threading.RLock()
         self._input_lock = threading.Lock()
         self._control_client_id: str | None = None
@@ -197,6 +200,7 @@ class SimulationRuntime:
                 with self._input_lock:
                     self.router.reset_client()
                 self._active_transition = None
+                self._pending_lock_event = None
                 self.controller.initialize(self.session.observe_joint_positions())
                 self._last_decision = {
                     "accepted": False,
@@ -224,6 +228,7 @@ class SimulationRuntime:
             self._armed = False
             self._lease_epoch = None
             self._active_transition = None
+            self._pending_lock_event = None
             with self._input_lock:
                 self.router.clear()
             self._last_decision = {
@@ -291,6 +296,7 @@ class SimulationRuntime:
             if self._armed and not intent.input_fresh:
                 measured = self.session.observe_joint_positions()
                 self._active_transition = None
+                self._pending_lock_event = None
                 self.controller.initialize(measured)
                 self._last_decision = {
                     "accepted": False,
@@ -326,16 +332,32 @@ class SimulationRuntime:
                 if self._active_transition.complete:
                     name = self._active_transition.name
                     self._active_transition = None
-                    self.controller.initialize(self.session.observe_joint_positions())
+                    arrived = self.session.observe_joint_positions()
+                    self.controller.initialize(arrived)
+                    lock_event = self._pending_lock_event
+                    self._pending_lock_event = None
+                    lock_decision = (
+                        None
+                        if lock_event is None
+                        else self.controller.apply_mode_event(lock_event, arrived)
+                    )
                     self._last_decision = {
-                        "accepted": True,
-                        "reason_code": "OK",
-                        "message": f"{name} transition completed; lock was not enabled automatically",
+                        "accepted": (
+                            True if lock_decision is None else lock_decision.accepted
+                        ),
+                        "reason_code": (
+                            "OK"
+                            if lock_decision is None
+                            else lock_decision.reason_code.value
+                        ),
+                        "message": (
+                            f"{name} transition completed"
+                            if lock_decision is None
+                            else f"{name} transition completed; {lock_decision.message}"
+                        ),
                     }
                 return
             handled = {
-                DiscreteEvent.ALIGN_STRAIGHT_DOWN,
-                DiscreteEvent.ALIGN_CAMERA_PLANE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -373,8 +395,6 @@ class SimulationRuntime:
             for event in events
             if event
             in {
-                DiscreteEvent.ALIGN_STRAIGHT_DOWN,
-                DiscreteEvent.ALIGN_CAMERA_PLANE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -392,6 +412,7 @@ class SimulationRuntime:
                 "message": "only one transition shortcut can start per tick",
             }
             return
+        event = requested[0]
         target = self.controller.accepted_target
         if target is None:
             return
@@ -411,27 +432,9 @@ class SimulationRuntime:
             max_joint_speed_deg_s=10.0,
             max_joint_acceleration_deg_s2=20.0,
         )
-        event = requested[0]
+        self._pending_lock_event = None
         try:
-            if event is DiscreteEvent.ALIGN_STRAIGHT_DOWN:
-                plan = plan_straight_down_transition(
-                    self.resolver,
-                    measured,
-                    target,
-                    limits,
-                    segment_validator=self._validate_segment,
-                )
-                name = "point-down"
-            elif event is DiscreteEvent.ALIGN_CAMERA_PLANE:
-                plan = plan_camera_level_transition(
-                    self.resolver,
-                    measured,
-                    target,
-                    limits,
-                    segment_validator=self._validate_segment,
-                )
-                name = "camera-level"
-            elif event in {
+            if event in {
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -478,6 +481,13 @@ class SimulationRuntime:
                     segment_validator=self._validate_segment,
                     preserve_joint_names=("wrist_roll",) if preserve_wrist else (),
                     preserve_gripper=preserve_wrist,
+                    limits_override=MotionLimits(
+                        control_rate_hz=self.control_rate_hz,
+                        max_joint_speed_deg_s=PRESET_MAX_SPEED_DEG_S,
+                        max_joint_acceleration_deg_s2=(
+                            PRESET_MAX_ACCELERATION_DEG_S2
+                        ),
+                    ),
                 )
                 name = "partial-home" if preserve_wrist else preset_name
             self._active_transition = ActiveTransition(plan, name)
@@ -487,6 +497,7 @@ class SimulationRuntime:
                 "message": f"started preflighted {name} transition",
             }
         except Exception as exc:
+            self._pending_lock_event = None
             reason_code = transition_rejection_reason(exc)
             self._last_decision = {
                 "accepted": False,
@@ -593,6 +604,9 @@ class SimulationRuntime:
                 ),
                 "tool_roll_deg": (
                     None if target is None else math.degrees(target.tool_roll_rad)
+                ),
+                "wrist_roll_limits_deg": list(
+                    self.planner.joint_limits_deg["wrist_roll"]
                 ),
                 "jaw_position": (
                     None if target is None else target.jaw_position

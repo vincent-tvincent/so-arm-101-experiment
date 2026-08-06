@@ -59,7 +59,9 @@ class InteractiveController:
         change_tolerance: float = 1e-9,
         down_tolerance_rad: float = math.radians(2.0),
         camera_plane_tolerance_rad: float = math.radians(2.0),
-        max_rate_resolves: int = 3,
+        max_rate_resolves: int = 4,
+        rate_progress_tolerance: float = 1e-9,
+        max_pending_translation_m: float = 0.002,
     ) -> None:
         if tuple(joint_limiter.joint_names) != ARM_JOINTS:
             raise ValueError("joint_limiter must use the standard five SO-101 joints")
@@ -69,6 +71,16 @@ class InteractiveController:
             raise ValueError("lock tolerances must be positive")
         if max_rate_resolves < 1:
             raise ValueError("max_rate_resolves must be positive")
+        if (
+            not math.isfinite(rate_progress_tolerance)
+            or not 0.0 < rate_progress_tolerance < 1.0
+        ):
+            raise ValueError("rate_progress_tolerance must be within (0, 1)")
+        if (
+            not math.isfinite(max_pending_translation_m)
+            or max_pending_translation_m <= 0.0
+        ):
+            raise ValueError("max_pending_translation_m must be positive and finite")
         self.resolver = resolver
         self.joint_limiter = joint_limiter
         self.jaw_integrator = jaw_integrator
@@ -77,9 +89,12 @@ class InteractiveController:
         self.down_tolerance_rad = down_tolerance_rad
         self.camera_plane_tolerance_rad = camera_plane_tolerance_rad
         self.max_rate_resolves = max_rate_resolves
+        self.rate_progress_tolerance = rate_progress_tolerance
+        self.max_pending_translation_m = max_pending_translation_m
         self.accepted_target: InteractiveTarget | None = None
         self.accepted_joints: dict[str, float] | None = None
         self.effective_dispatched_target: dict[str, float] | None = None
+        self._pending_translation_W_m = (0.0, 0.0, 0.0)
 
     @property
     def initialized(self) -> bool:
@@ -100,7 +115,12 @@ class InteractiveController:
         }
         self.joint_limiter.reset()
         self.jaw_integrator.reset(float(measured["gripper"]))
+        self._pending_translation_W_m = (0.0, 0.0, 0.0)
         return target
+
+    @property
+    def pending_translation_W_m(self) -> tuple[float, float, float]:
+        return self._pending_translation_W_m
 
     def _require_state(self) -> tuple[InteractiveTarget, dict[str, float], dict[str, float]]:
         if (
@@ -178,6 +198,20 @@ class InteractiveController:
                 reason=ReasonCode.NO_CHANGE,
                 message="multiple orientation-mode toggles in one tick were rejected",
             )
+        if mode_events:
+            self._pending_translation_W_m = (0.0, 0.0, 0.0)
+            # A mode change re-anchors the semantic target at the measured
+            # pose. Carrying the prior mode's virtual joint velocity and
+            # effective command latch across that re-anchor can classify every
+            # first command in the new mode as a perpetual direction reversal.
+            self.accepted_joints = {
+                name: float(measured[name]) for name in ARM_JOINTS
+            }
+            self.effective_dispatched_target = {
+                name: float(measured[name])
+                for name in (*ARM_JOINTS, "gripper")
+            }
+            self.joint_limiter.reset()
         if not mode_events:
             return None
         event = mode_events[0]
@@ -291,6 +325,23 @@ class InteractiveController:
             message="camera plane locked; in-plane yaw remains free",
         )
 
+    def apply_mode_event(
+        self,
+        event: DiscreteEvent,
+        measured: Mapping[str, float],
+    ) -> CommandDecision:
+        """Apply one non-motion orientation-mode event after preflight.
+
+        Session runtimes use this to latch a lock immediately after its
+        alignment trajectory reaches the measured endpoint.  It never plans
+        or dispatches actuator motion.
+        """
+
+        decision = self._handle_mode_events((event,), measured)
+        if decision is None:
+            raise ValueError(f"{event.value} is not an orientation-mode event")
+        return decision
+
     def _provisional_target(
         self,
         intent: ControlIntent,
@@ -298,8 +349,13 @@ class InteractiveController:
         dt_s: float,
     ) -> InteractiveTarget:
         current, _, _ = self._require_state()
+        translation_active = any(
+            abs(float(value)) > 0.0
+            for value in intent.translation_velocity_W_m_s
+        )
         position = tuple(
             current.position_W_m[index]
+            + (self._pending_translation_W_m[index] if translation_active else 0.0)
             + intent.translation_velocity_W_m_s[index] * dt_s
             for index in range(3)
         )
@@ -321,6 +377,110 @@ class InteractiveController:
             tool_roll_rad=roll,
             jaw_position=jaw_position,
         )
+
+    def _retain_pending_translation(
+        self,
+        current: InteractiveTarget,
+        desired: InteractiveTarget,
+        intent: ControlIntent,
+    ) -> float:
+        """Retain a bounded unresolved Cartesian request for a later key tick.
+
+        LeRobot IK can legitimately return no actuator change for a sub-mm
+        Cartesian request, or fail to converge for one very small step at a
+        difficult pose. Repeating the key used to retry the identical step
+        forever because the accepted semantic target never moved. Preserve
+        only the translation residual, cap it tightly, and retry it when a
+        translation key is next active. Orientation, joint-limit, camera, and
+        dispatch failures are never accumulated here.
+        """
+
+        if not any(
+            abs(float(value)) > 0.0
+            for value in intent.translation_velocity_W_m_s
+        ):
+            return math.sqrt(
+                sum(value * value for value in self._pending_translation_W_m)
+            )
+        residual = tuple(
+            desired.position_W_m[index] - current.position_W_m[index]
+            for index in range(3)
+        )
+        norm = math.sqrt(sum(value * value for value in residual))
+        if norm > self.max_pending_translation_m:
+            scale = self.max_pending_translation_m / norm
+            residual = tuple(value * scale for value in residual)
+            norm = self.max_pending_translation_m
+        self._pending_translation_W_m = residual
+        return norm
+
+    def _resolve_with_step_backoff(
+        self,
+        target: InteractiveTarget,
+        current: InteractiveTarget,
+        current_joints: Mapping[str, float],
+        *,
+        allow_backoff: bool,
+        preserve_wrist_roll: bool = False,
+    ) -> tuple[ResolvedPose, InteractiveTarget, float]:
+        """Resolve a jog, shrinking a failed Cartesian or orientation step.
+
+        A slow control tick can turn a velocity command into a several-mm IK
+        target. Near some valid SO-101 poses, a 1--2 mm lateral target converges
+        while a 4--10 mm target from the same seed does not. Try bounded smaller
+        fractions before retaining a genuinely sub-resolution request.
+        """
+
+        try:
+            return (
+                self.resolver.resolve(
+                    target,
+                    seed_joint_positions_deg=current_joints,
+                    locked_joint_positions_deg=(
+                        {"wrist_roll": float(current_joints["wrist_roll"])}
+                        if preserve_wrist_roll
+                        else None
+                    ),
+                ),
+                target,
+                1.0,
+            )
+        except IKPlanningError as original:
+            if not allow_backoff:
+                raise
+            # Maximum-speed input can represent about 20 mm after a slow
+            # physical tick.  Near a constrained but still movable pose the
+            # official IK may only converge for a sub-millimeter step.  Keep
+            # halving to 1/64 instead of incorrectly reporting the entire
+            # Cartesian direction as unreachable.  This remains bounded and
+            # every accepted candidate still passes the normal limiter and
+            # full safety validation below.
+            for scale in (
+                0.5,
+                0.25,
+                0.125,
+                0.0625,
+                0.03125,
+                0.015625,
+            ):
+                candidate = self._shrink_target(current, target, scale)
+                try:
+                    return (
+                        self.resolver.resolve(
+                            candidate,
+                            seed_joint_positions_deg=current_joints,
+                            locked_joint_positions_deg=(
+                                {"wrist_roll": float(current_joints["wrist_roll"])}
+                                if preserve_wrist_roll
+                                else None
+                            ),
+                        ),
+                        candidate,
+                        scale,
+                    )
+                except IKPlanningError:
+                    continue
+            raise original
 
     def _shrink_target(
         self,
@@ -413,6 +573,24 @@ class InteractiveController:
         desired = self._provisional_target(
             intent, jaw_proposal.commanded_position, dt_s
         )
+        translation_active = any(
+            abs(float(value)) > 0.0
+            for value in intent.translation_velocity_W_m_s
+        )
+        pure_translation = (
+            translation_active
+            and abs(intent.elevation_rate_rad_s) <= self.change_tolerance
+            and abs(intent.tool_roll_rate_rad_s) <= self.change_tolerance
+            and abs(intent.jaw_velocity_units_s) <= self.change_tolerance
+        )
+        elevation_active = (
+            abs(intent.elevation_rate_rad_s) > self.change_tolerance
+        )
+        preserve_wrist_roll = (
+            (translation_active or elevation_active)
+            and abs(intent.tool_roll_rate_rad_s) <= self.change_tolerance
+            and current.orientation_mode is not OrientationMode.STRAIGHT_DOWN_LOCKED
+        )
         arm_changed = self._arm_changed(desired)
         jaw_changed = (
             abs(jaw_proposal.commanded_position - current.jaw_position)
@@ -420,6 +598,19 @@ class InteractiveController:
         )
         if not arm_changed and not jaw_changed:
             self.joint_limiter.brake(dt_s=dt_s)
+            if pure_translation:
+                pending_norm = self._retain_pending_translation(
+                    current, desired, intent
+                )
+                return self._decision(
+                    accepted=True,
+                    reason=ReasonCode.NO_CHANGE,
+                    message=(
+                        "sub-millimeter Cartesian intent retained "
+                        f"({pending_norm * 1000.0:.3f} mm pending)"
+                    ),
+                    desired=desired,
+                )
             return self._decision(
                 accepted=True,
                 reason=ReasonCode.NO_CHANGE,
@@ -430,13 +621,20 @@ class InteractiveController:
         resolved: ResolvedPose | None = None
         limiter_proposal = None
         bounded_target = desired
+        translation_backoff_scale = 1.0
         if arm_changed:
             try:
                 for _ in range(self.max_rate_resolves):
-                    resolved = self.resolver.resolve(
-                        bounded_target,
-                        seed_joint_positions_deg=current_joints,
+                    resolved, bounded_target, backoff_scale = (
+                        self._resolve_with_step_backoff(
+                            bounded_target,
+                            current,
+                            current_joints,
+                            allow_backoff=True,
+                            preserve_wrist_roll=preserve_wrist_roll,
+                        )
                     )
+                    translation_backoff_scale *= backoff_scale
                     limiter_proposal = self.joint_limiter.propose(
                         current_joints,
                         resolved.joint_positions_deg,
@@ -453,7 +651,16 @@ class InteractiveController:
                             ),
                             desired=desired,
                         )
-                    if not limiter_proposal.limited:
+                    if (
+                        not limiter_proposal.limited
+                        or limiter_proposal.progress
+                        >= 1.0 - self.rate_progress_tolerance
+                    ):
+                        # Numerical IK/re-solve noise can leave a part-per-billion
+                        # remainder even though the chord has converged. Treating
+                        # that remainder as a new braking cycle makes a held key
+                        # stall forever. The tolerance is dimensionless and does
+                        # not bypass any position or camera-boundary validation.
                         break
                     bounded_target = self._shrink_target(
                         current, bounded_target, limiter_proposal.progress
@@ -472,6 +679,19 @@ class InteractiveController:
                 assert resolved is not None and limiter_proposal is not None
             except IKPlanningError as exc:
                 self.joint_limiter.brake(dt_s=dt_s)
+                if pure_translation:
+                    pending_norm = self._retain_pending_translation(
+                        current, desired, intent
+                    )
+                    return self._decision(
+                        accepted=True,
+                        reason=ReasonCode.NO_CHANGE,
+                        message=(
+                            "Cartesian IK step retained for accumulation "
+                            f"({pending_norm * 1000.0:.3f} mm pending): {exc}"
+                        ),
+                        desired=desired,
+                    )
                 return self._decision(
                     accepted=False,
                     reason=ReasonCode.IK_NO_CONVERGENCE,
@@ -511,6 +731,20 @@ class InteractiveController:
         if not sparse_action:
             if arm_changed:
                 self.joint_limiter.brake(dt_s=dt_s)
+            if arm_changed and pure_translation and resolved is not None:
+                pending_norm = self._retain_pending_translation(
+                    current, desired, intent
+                )
+                return self._decision(
+                    accepted=True,
+                    reason=ReasonCode.NO_CHANGE,
+                    message=(
+                        "Cartesian target resolved below actuator resolution; "
+                        f"{pending_norm * 1000.0:.3f} mm retained"
+                    ),
+                    desired=desired,
+                    resolved=resolved,
+                )
             return self._decision(
                 accepted=True,
                 reason=ReasonCode.NO_CHANGE,
@@ -572,6 +806,8 @@ class InteractiveController:
         if limiter_proposal is not None:
             self.joint_limiter.commit(limiter_proposal)
             self.accepted_joints = dict(resolved.joint_positions_deg)
+            if translation_active:
+                self._pending_translation_W_m = (0.0, 0.0, 0.0)
         if jaw_changed:
             self.jaw_integrator.commit(jaw_proposal)
 
@@ -614,7 +850,12 @@ class InteractiveController:
         return CommandDecision(
             accepted=True,
             reason_code=ReasonCode.OK,
-            message="validated sparse setpoint dispatched",
+            message=(
+                "validated sparse setpoint dispatched after IK step "
+                f"backoff ({translation_backoff_scale:.3f}x)"
+                if translation_backoff_scale < 1.0
+                else "validated sparse setpoint dispatched"
+            ),
             user_desired_target=desired,
             accepted_achievable_target=self.accepted_target,
             resolved_pose=resolved,

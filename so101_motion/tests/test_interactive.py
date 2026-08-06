@@ -35,12 +35,15 @@ from so101_motion.interactive import (
 )
 from so101_motion.interactive.models import InteractiveTarget
 from so101_motion.interactive.physical_runtime import (
+    WRIST_VIEW_MAX_ACCELERATION_DEG_S2,
+    WRIST_VIEW_MAX_SPEED_DEG_S,
     _install_minimum_single_motor_retries,
     make_official_follower_factory,
 )
 from so101_motion.interactive.transitions import (
     ActiveTransition,
     bounded_transition_return,
+    home_wrist_roll_reference_deg,
     plan_preset_transition,
     plan_wrist_roll_transition,
     transition_rejection_reason,
@@ -120,18 +123,18 @@ class InputRouterTests(unittest.TestCase):
         )
 
     def test_optional_deadman_and_shift_boost_with_diagonal_normalization(self) -> None:
-        self.router.key_down("KeyW", sequence=1)
-        self.router.key_down("KeyA", sequence=2)
-        self.router.key_down("KeyQ", sequence=3)
+        self.router.key_down("KeyK", sequence=1)
+        self.router.key_down("KeyH", sequence=2)
+        self.router.key_down("KeyD", sequence=3)
         no_deadman = self.router.build_intent()
         self.assertEqual(no_deadman.translation_velocity_W_m_s, (0.0, 0.0, 0.0))
 
         self.router.key_down("ShiftLeft", sequence=4)
         intent = self.router.build_intent()
         self.assertTrue(intent.deadman_active)
-        self.assertEqual(intent.profile, JogProfileName.COARSE)
+        self.assertEqual(intent.profile, JogProfileName.MAXIMUM)
         self.assertAlmostEqual(
-            np.linalg.norm(intent.translation_velocity_W_m_s), 0.040, places=12
+            np.linalg.norm(intent.translation_velocity_W_m_s), 0.160, places=12
         )
         self.assertGreater(intent.translation_velocity_W_m_s[0], 0.0)
         self.assertGreater(intent.translation_velocity_W_m_s[1], 0.0)
@@ -140,18 +143,19 @@ class InputRouterTests(unittest.TestCase):
     def test_continuous_motion_can_be_configured_without_deadman(self) -> None:
         router = BrowserInputRouter(clock_ns=self.clock)
         router.heartbeat(sequence=0, focus=True, visible=True)
-        router.key_down("KeyW", sequence=1)
+        router.key_down("KeyK", sequence=1)
 
         intent = router.build_intent()
 
         self.assertFalse(intent.deadman_active)
+        self.assertEqual(intent.profile, JogProfileName.COARSE)
         self.assertGreater(intent.translation_velocity_W_m_s[0], 0.0)
 
     def test_shift_temporarily_uses_maximum_profile_then_restores_selection(self) -> None:
         router = BrowserInputRouter(clock_ns=self.clock)
         router.heartbeat(sequence=0, focus=True, visible=True)
         router.key_down("Digit1", sequence=1)
-        router.key_down("KeyW", sequence=2)
+        router.key_down("KeyK", sequence=2)
         fine = router.build_intent()
 
         router.key_down("ShiftLeft", sequence=3)
@@ -162,7 +166,7 @@ class InputRouterTests(unittest.TestCase):
 
         self.assertEqual(router.selected_profile, JogProfileName.FINE)
         self.assertEqual(fine.profile, JogProfileName.FINE)
-        self.assertEqual(boosted.profile, JogProfileName.COARSE)
+        self.assertEqual(boosted.profile, JogProfileName.MAXIMUM)
         self.assertGreater(
             boosted.translation_velocity_W_m_s[0],
             fine.translation_velocity_W_m_s[0],
@@ -173,58 +177,100 @@ class InputRouterTests(unittest.TestCase):
             fine.translation_velocity_W_m_s,
         )
 
-    def test_q_is_up_e_is_down_and_u_o_are_continuous(self) -> None:
+    def test_vim_x_z_and_brackets_use_the_requested_directions(self) -> None:
         self.router.key_down("ShiftLeft", sequence=1)
-        self.router.key_down("KeyQ", sequence=2)
-        self.router.key_down("KeyU", sequence=3)
+        self.router.key_down("KeyJ", sequence=2)
+        self.router.key_down("BracketLeft", sequence=3)
         first = self.router.build_intent()
-        self.assertGreater(first.translation_velocity_W_m_s[2], 0.0)
+        self.assertLess(first.translation_velocity_W_m_s[0], 0.0)
         self.assertGreater(first.jaw_velocity_units_s, 0.0)
 
-        self.router.key_up("KeyQ", sequence=4)
-        self.router.key_down("KeyE", sequence=5)
-        self.router.key_down("KeyO", sequence=6)
+        self.router.key_up("KeyJ", sequence=4)
+        self.router.key_up("BracketLeft", sequence=5)
+        self.router.key_down("KeyK", sequence=6)
+        self.router.key_down("BracketRight", sequence=7)
         second = self.router.build_intent()
-        self.assertLess(second.translation_velocity_W_m_s[2], 0.0)
-        self.assertEqual(second.jaw_velocity_units_s, 0.0)
+        self.assertGreater(second.translation_velocity_W_m_s[0], 0.0)
+        self.assertLess(second.jaw_velocity_units_s, 0.0)
+
+    def test_d_and_f_move_z_up_and_down(self) -> None:
+        self.router.key_down("ShiftLeft", sequence=1)
+        self.router.key_down("KeyD", sequence=2)
+        up = self.router.build_intent()
+        self.assertGreater(up.translation_velocity_W_m_s[2], 0.0)
+
+        self.router.key_up("KeyD", sequence=3)
+        self.router.key_down("KeyF", sequence=4)
+        down = self.router.build_intent()
+        self.assertLess(down.translation_velocity_W_m_s[2], 0.0)
 
     def test_orientation_signs_and_profile_keys(self) -> None:
         router = BrowserInputRouter(clock_ns=self.clock)
         router.heartbeat(sequence=0, focus=True, visible=True)
         router.key_down("Digit1", sequence=1)
-        router.key_down("KeyI", sequence=2)
-        router.key_down("KeyJ", sequence=3)
+        router.key_down("KeyU", sequence=2)
+        router.key_down("KeyS", sequence=3)
         intent = router.build_intent()
         self.assertEqual(router.selected_profile, JogProfileName.FINE)
         self.assertEqual(intent.profile, JogProfileName.FINE)
-        self.assertAlmostEqual(intent.elevation_rate_rad_s, math.radians(5.0))
-        self.assertAlmostEqual(intent.tool_roll_rate_rad_s, -math.radians(5.0))
+        self.assertAlmostEqual(intent.elevation_rate_rad_s, math.radians(10.0))
+        self.assertAlmostEqual(intent.tool_roll_rate_rad_s, math.radians(10.0))
+
+        router.key_up("KeyU", sequence=4)
+        router.key_up("KeyS", sequence=5)
+        router.key_down("KeyI", sequence=6)
+        router.key_down("KeyG", sequence=7)
+        reversed_intent = router.build_intent()
+        self.assertAlmostEqual(
+            reversed_intent.elevation_rate_rad_s, -math.radians(10.0)
+        )
+        self.assertAlmostEqual(
+            reversed_intent.tool_roll_rate_rad_s, -math.radians(10.0)
+        )
+
+    def test_speed_keys_four_and_five_select_faster_profiles(self) -> None:
+        router = BrowserInputRouter(clock_ns=self.clock)
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("Digit4", sequence=1)
+        router.key_down("KeyK", sequence=2)
+        fast = router.build_intent()
+        router.key_up("Digit4", sequence=3)
+        router.key_down("Digit5", sequence=4)
+        maximum = router.build_intent()
+
+        self.assertEqual(fast.profile, JogProfileName.FAST)
+        self.assertAlmostEqual(fast.translation_velocity_W_m_s[0], 0.120)
+        self.assertEqual(maximum.profile, JogProfileName.MAXIMUM)
+        self.assertAlmostEqual(maximum.translation_velocity_W_m_s[0], 0.160)
 
     def test_edge_events_ignore_repeat_and_ctrl_shortcuts(self) -> None:
-        self.router.key_down("KeyM", sequence=1)
-        self.router.key_down("KeyM", sequence=2)
+        self.router.key_down("Tab", sequence=1)
+        self.router.key_down("Tab", sequence=2)
         first = self.router.build_intent()
         second = self.router.build_intent()
         self.assertEqual(first.discrete_events, (DiscreteEvent.TOGGLE_POSITION_ONLY,))
         self.assertEqual(second.discrete_events, ())
 
-        self.router.key_down("KeyH", sequence=3)
+        self.router.key_down("Space", sequence=3)
         partial_home = self.router.build_intent()
         self.assertIn(
             DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
             partial_home.discrete_events,
         )
-        self.router.key_up("KeyH", sequence=4)
-        self.router.key_down("ShiftLeft", sequence=5)
-        self.router.key_down("KeyH", sequence=6)
+        self.router.key_up("Space", sequence=4)
+        self.router.key_down("KeyN", sequence=5)
         full_home = self.router.build_intent()
         self.assertIn(DiscreteEvent.REQUEST_HOME, full_home.discrete_events)
+        self.router.key_up("KeyN", sequence=6)
+        self.router.key_down("KeyM", sequence=7)
+        fold = self.router.build_intent()
+        self.assertIn(DiscreteEvent.REQUEST_FOLD, fold.discrete_events)
 
     def test_three_wrist_view_shortcuts_are_edge_triggered(self) -> None:
         cases = (
-            ("BracketLeft", DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90),
-            ("Backslash", DiscreteEvent.WRIST_ROLL_REFERENCE),
-            ("BracketRight", DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90),
+            ("KeyR", DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90),
+            ("KeyE", DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90),
+            ("KeyT", DiscreteEvent.WRIST_ROLL_REFERENCE),
         )
         sequence = 1
         for code, expected in cases:
@@ -244,7 +290,7 @@ class InputRouterTests(unittest.TestCase):
         self.assertEqual(self.router.build_intent().discrete_events, ())
     def test_focus_loss_and_stale_heartbeat_clear_held_keys(self) -> None:
         self.router.key_down("ShiftLeft", sequence=1)
-        self.router.key_down("KeyW", sequence=2)
+        self.router.key_down("KeyK", sequence=2)
         self.clock.now_ns += 300_000_000
         stale = self.router.build_intent()
         self.assertFalse(stale.input_fresh)
@@ -253,8 +299,8 @@ class InputRouterTests(unittest.TestCase):
 
     def test_quick_deadman_chord_produces_exactly_one_motion_tick(self) -> None:
         self.router.key_down("ShiftLeft", sequence=1)
-        self.router.key_down("KeyS", sequence=2)
-        self.router.key_up("KeyS", sequence=3)
+        self.router.key_down("KeyJ", sequence=2)
+        self.router.key_up("KeyJ", sequence=3)
         self.router.key_up("ShiftLeft", sequence=4)
 
         tap = self.router.build_intent()
@@ -266,12 +312,12 @@ class InputRouterTests(unittest.TestCase):
         )
 
     def test_out_of_order_client_sequence_is_rejected(self) -> None:
-        self.assertTrue(self.router.key_down("KeyW", sequence=1))
-        self.assertFalse(self.router.key_up("KeyW", sequence=1))
-        self.assertIn("KeyW", self.router.held_codes)
+        self.assertTrue(self.router.key_down("KeyK", sequence=1))
+        self.assertFalse(self.router.key_up("KeyK", sequence=1))
+        self.assertIn("KeyK", self.router.held_codes)
 
     def test_new_control_client_resets_sequence_and_keys(self) -> None:
-        self.router.key_down("KeyW", sequence=1)
+        self.router.key_down("KeyK", sequence=1)
         self.router.reset_client()
         self.assertEqual(self.router.held_codes, ())
         self.assertTrue(
@@ -285,13 +331,29 @@ class InputRouterTests(unittest.TestCase):
         )
         router.heartbeat(sequence=0, focus=True, visible=True)
         router.key_down("ShiftLeft", sequence=1)
-        router.key_down("KeyW", sequence=2)
+        router.key_down("KeyK", sequence=2)
         intent = router.build_intent()
         self.assertAlmostEqual(intent.translation_velocity_W_m_s[0], 0.0, places=12)
         self.assertGreater(intent.translation_velocity_W_m_s[1], 0.0)
 
 
 class TransitionDispatchTests(unittest.TestCase):
+    def test_camera_view_reference_comes_from_home_not_measured_startup(self) -> None:
+        home_pose = {**ARM_ZERO, "wrist_roll": 17.0}
+        home = PresetArtifact(
+            name="home",
+            robot_id="test",
+            joint_positions_deg=home_pose,
+            gripper_position=None,
+            gripper_policy="preserve",
+            entry_anchor_deg=ARM_ZERO,
+            allowed_entry_region_deg={
+                name: (-180.0, 180.0) for name in ARM_JOINT_NAMES
+            },
+        )
+
+        self.assertEqual(home_wrist_roll_reference_deg({"home": home}), 17.0)
+
     def test_absolute_wrist_roll_transition_preserves_other_joints(self) -> None:
         from so101_motion import SO101MotionPlanner
 
@@ -323,6 +385,18 @@ class TransitionDispatchTests(unittest.TestCase):
             for name in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"):
                 self.assertEqual(sample.joint_positions_deg[name], measured[name])
             self.assertEqual(sample.gripper_position, measured["gripper"])
+
+        faster_view_plan = plan_wrist_roll_transition(
+            planner,
+            {**measured, "wrist_roll": 0.0},
+            90.0,
+            MotionLimits(
+                control_rate_hz=30.0,
+                max_joint_speed_deg_s=WRIST_VIEW_MAX_SPEED_DEG_S,
+                max_joint_acceleration_deg_s2=WRIST_VIEW_MAX_ACCELERATION_DEG_S2,
+            ),
+        )
+        self.assertLess(faster_view_plan.duration_s, 2.1)
 
         moved_measured = {**measured, "wrist_roll": -35.0}
         repeated = plan_wrist_roll_transition(
@@ -386,6 +460,11 @@ class TransitionDispatchTests(unittest.TestCase):
             preset,
             preserve_joint_names=("wrist_roll",),
             preserve_gripper=True,
+            limits_override=MotionLimits(
+                control_rate_hz=30.0,
+                max_joint_speed_deg_s=30.0,
+                max_joint_acceleration_deg_s2=120.0,
+            ),
         )
 
         for sample in plan.samples:
@@ -394,6 +473,14 @@ class TransitionDispatchTests(unittest.TestCase):
         endpoint = plan.samples[-1].joint_positions_deg
         for name in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"):
             self.assertEqual(endpoint[name], home[name])
+        slow_plan = plan_preset_transition(
+            planner,
+            measured,
+            preset,
+            preserve_joint_names=("wrist_roll",),
+            preserve_gripper=True,
+        )
+        self.assertLess(plan.duration_s, slow_plan.duration_s)
 
     def test_accepts_quantized_and_clipped_return_on_requested_path(self) -> None:
         effective = {"shoulder_lift": -60.0, "elbow_flex": 95.0}
@@ -665,6 +752,8 @@ class FakeResolver:
         self.camera_rotation_GK = None
         self.resolve_calls = 0
         self.fail = False
+        self.minimum_translation_step_m = 0.0
+        self.maximum_translation_step_m = math.inf
 
     def latch_from_measured(
         self,
@@ -689,12 +778,37 @@ class FakeResolver:
             jaw_position=gripper,
         )
 
-    def resolve(self, target, *, seed_joint_positions_deg) -> ResolvedPose:
+    def resolve(
+        self,
+        target,
+        *,
+        seed_joint_positions_deg,
+        locked_joint_positions_deg=None,
+    ) -> ResolvedPose:
         self.resolve_calls += 1
         if self.fail:
             from so101_motion import IKPlanningError
 
             raise IKPlanningError("fake unreachable")
+        seed_position = (
+            float(seed_joint_positions_deg["shoulder_pan"]) / 1000.0,
+            float(seed_joint_positions_deg["shoulder_lift"]) / 1000.0,
+            float(seed_joint_positions_deg["elbow_flex"]) / 1000.0,
+        )
+        translation = math.sqrt(
+            sum(
+                (target.position_W_m[index] - seed_position[index]) ** 2
+                for index in range(3)
+            )
+        )
+        if 0.0 < translation < self.minimum_translation_step_m:
+            from so101_motion import IKPlanningError
+
+            raise IKPlanningError("fake sub-resolution Cartesian step")
+        if translation > self.maximum_translation_step_m:
+            from so101_motion import IKPlanningError
+
+            raise IKPlanningError("fake oversized Cartesian step")
         joints = dict(seed_joint_positions_deg)
         joints["shoulder_pan"] = target.position_W_m[0] * 1000.0
         joints["shoulder_lift"] = target.position_W_m[1] * 1000.0
@@ -740,8 +854,8 @@ class ControllerTests(unittest.TestCase):
                 ARM_JOINT_NAMES, max_speed=20.0, max_acceleration=200.0
             ),
             JawTargetIntegrator(
-                open_endpoint_units=0.0,
-                close_endpoint_units=100.0,
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
                 max_speed_units_s=20.0,
                 max_acceleration_units_s2=200.0,
                 initial_position=50.0,
@@ -796,6 +910,52 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("shoulder_pan.pos", self.dispatched[0])
         self.assertNotIn("gripper.pos", self.dispatched[0])
 
+    def test_small_y_requests_accumulate_until_ik_can_resolve_them(self) -> None:
+        self.resolver.minimum_translation_step_m = 0.0005
+        intent = fresh_intent(
+            translation_velocity_W_m_s=(0.0, 0.002, 0.0)
+        )
+
+        first = self.controller.step(
+            intent, measured=self.measured, dt_s=0.1, dispatch=self.dispatch
+        )
+        second = self.controller.step(
+            intent, measured=self.measured, dt_s=0.1, dispatch=self.dispatch
+        )
+        third = self.controller.step(
+            intent, measured=self.measured, dt_s=0.1, dispatch=self.dispatch
+        )
+
+        self.assertEqual(first.reason_code, ReasonCode.NO_CHANGE)
+        self.assertEqual(second.reason_code, ReasonCode.NO_CHANGE)
+        self.assertIn("retained", first.message)
+        self.assertEqual(third.reason_code, ReasonCode.OK)
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertAlmostEqual(
+            self.controller.accepted_target.position_W_m[1], 0.0006
+        )
+        self.assertEqual(
+            self.controller.pending_translation_W_m, (0.0, 0.0, 0.0)
+        )
+
+    def test_large_y_tick_backs_off_to_a_solvable_step(self) -> None:
+        self.resolver.maximum_translation_step_m = 0.0021
+
+        decision = self.controller.step(
+            fresh_intent(
+                translation_velocity_W_m_s=(0.0, 0.040, 0.0)
+            ),
+            measured=self.measured,
+            dt_s=0.1,
+            dispatch=self.dispatch,
+        )
+
+        self.assertEqual(decision.reason_code, ReasonCode.OK)
+        self.assertIn("backoff", decision.message)
+        self.assertAlmostEqual(
+            self.controller.accepted_target.position_W_m[1], 0.002
+        )
+
     def test_direction_reversal_brakes_then_moves_without_rate_limit_error(self) -> None:
         controller = InteractiveController(
             FakeResolver(),  # type: ignore[arg-type]
@@ -803,8 +963,8 @@ class ControllerTests(unittest.TestCase):
                 ARM_JOINT_NAMES, max_speed=10.0, max_acceleration=20.0
             ),
             JawTargetIntegrator(
-                open_endpoint_units=0.0,
-                close_endpoint_units=100.0,
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
                 max_speed_units_s=20.0,
                 max_acceleration_units_s2=40.0,
                 initial_position=50.0,
@@ -847,6 +1007,16 @@ class ControllerTests(unittest.TestCase):
         )
 
     def test_position_only_toggle_latches_without_dispatch(self) -> None:
+        self.controller.joint_limiter.commit(
+            self.controller.joint_limiter.propose(
+                {name: self.measured[name] for name in ARM_JOINT_NAMES},
+                {
+                    **{name: self.measured[name] for name in ARM_JOINT_NAMES},
+                    "shoulder_pan": self.measured["shoulder_pan"] + 1.0,
+                },
+                dt_s=0.1,
+            )
+        )
         decision = self.controller.step(
             fresh_intent(discrete_events=(DiscreteEvent.TOGGLE_POSITION_ONLY,)),
             measured=self.measured,
@@ -857,6 +1027,16 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             self.controller.accepted_target.orientation_mode,
             OrientationMode.POSITION_ONLY,
+        )
+        self.assertTrue(
+            all(
+                abs(value) < 1e-12
+                for value in self.controller.joint_limiter.committed_velocity.values()
+            )
+        )
+        self.assertEqual(
+            self.controller.accepted_joints,
+            {name: self.measured[name] for name in ARM_JOINT_NAMES},
         )
         self.assertEqual(self.dispatched, [])
 
@@ -887,7 +1067,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(decision.reason_code, ReasonCode.ACTION_ALTERED)
         self.assertEqual(self.controller.accepted_target, before)
         self.assertEqual(
-            self.controller.effective_dispatched_target["gripper"], 25.5
+            self.controller.effective_dispatched_target["gripper"], 24.5
         )
 
     def test_dispatch_exception_does_not_commit_accumulators(self) -> None:
@@ -997,6 +1177,260 @@ class SemanticIKIntegrationTests(unittest.TestCase):
                 assert solved.semantic_error_rad is not None
                 self.assertLess(solved.semantic_error_rad, math.radians(2.0))
 
+    def test_elevation_reversal_finishes_rate_convergence_at_camera_pose(self) -> None:
+        measured = {
+            "shoulder_pan": -6.9,
+            "shoulder_lift": 6.9,
+            "elbow_flex": 51.2,
+            "wrist_flex": -37.3,
+            "wrist_roll": -92.2,
+            "gripper": 17.8,
+        }
+        controller = InteractiveController(
+            self.resolver,
+            JointChordLimiter(
+                ARM_JOINT_NAMES, max_speed=10.0, max_acceleration=20.0
+            ),
+            JawTargetIntegrator(
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
+                max_speed_units_s=20.0,
+                max_acceleration_units_s2=40.0,
+                initial_position=measured["gripper"],
+            ),
+        )
+        controller.initialize(measured)
+        dispatch = lambda action: dict(action)
+
+        for _ in range(6):
+            controller.step(
+                fresh_intent(elevation_rate_rad_s=math.radians(25.0)),
+                measured=measured,
+                dt_s=0.05,
+                dispatch=dispatch,
+            )
+        elevation_before_reverse = controller.accepted_target.elevation_rad
+
+        decisions = []
+        for _ in range(20):
+            decision = controller.step(
+                fresh_intent(elevation_rate_rad_s=-math.radians(25.0)),
+                measured=measured,
+                dt_s=0.05,
+                dispatch=dispatch,
+            )
+            decisions.append(decision)
+            if controller.accepted_target.elevation_rad < elevation_before_reverse:
+                break
+
+        self.assertLess(
+            controller.accepted_target.elevation_rad, elevation_before_reverse
+        )
+        self.assertTrue(any(item.reason_code is ReasonCode.OK for item in decisions))
+
+    def test_home_pose_accepts_both_maximum_elevation_directions_with_backoff(self) -> None:
+        """A large orientation tick must shrink instead of failing outright."""
+
+        measured = {
+            "shoulder_pan": 0.44,
+            "shoulder_lift": -47.736,
+            "elbow_flex": 65.626,
+            "wrist_flex": -0.484,
+            "wrist_roll": -0.659,
+            "gripper": 13.306,
+        }
+        for direction in (-1.0, 1.0):
+            with self.subTest(direction=direction):
+                controller = InteractiveController(
+                    self.resolver,
+                    JointChordLimiter(
+                        ARM_JOINT_NAMES,
+                        max_speed=30.0,
+                        max_acceleration=120.0,
+                    ),
+                    JawTargetIntegrator(
+                        open_endpoint_units=100.0,
+                        close_endpoint_units=0.0,
+                        max_speed_units_s=120.0,
+                        max_acceleration_units_s2=240.0,
+                        initial_position=measured["gripper"],
+                    ),
+                )
+                controller.initialize(measured)
+                before = controller.accepted_target.elevation_rad
+                decision = controller.step(
+                    fresh_intent(
+                        elevation_rate_rad_s=direction * math.radians(100.0),
+                        profile=JogProfileName.MAXIMUM,
+                    ),
+                    measured=measured,
+                    dt_s=0.05,
+                    dispatch=lambda action: dict(action),
+                )
+
+                self.assertEqual(decision.reason_code, ReasonCode.OK)
+                self.assertAlmostEqual(
+                    decision.resolved_pose.joint_positions_deg["wrist_roll"],
+                    measured["wrist_roll"],
+                    places=9,
+                )
+                self.assertGreater(
+                    direction * (controller.accepted_target.elevation_rad - before),
+                    0.0,
+                )
+
+    def test_delayed_four_mm_y_tick_backs_off_at_live_camera_pose(self) -> None:
+        measured = {
+            "shoulder_pan": -0.6,
+            "shoulder_lift": -48.1,
+            "elbow_flex": 58.9,
+            "wrist_flex": 31.4,
+            "wrist_roll": -94.3,
+            "gripper": 21.7,
+        }
+        controller = InteractiveController(
+            self.resolver,
+            JointChordLimiter(
+                ARM_JOINT_NAMES, max_speed=10.0, max_acceleration=20.0
+            ),
+            JawTargetIntegrator(
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
+                max_speed_units_s=20.0,
+                max_acceleration_units_s2=40.0,
+                initial_position=measured["gripper"],
+            ),
+        )
+        controller.initialize(measured)
+        before_y = controller.accepted_target.position_W_m[1]
+
+        decision = controller.step(
+            fresh_intent(
+                translation_velocity_W_m_s=(0.0, 0.040, 0.0)
+            ),
+            measured=measured,
+            dt_s=0.1,
+            dispatch=lambda action: dict(action),
+        )
+
+        self.assertEqual(decision.reason_code, ReasonCode.OK)
+        self.assertIn("backoff", decision.message)
+        self.assertGreater(controller.accepted_target.position_W_m[1], before_y)
+
+    def test_elevated_physical_stall_pose_accepts_both_delayed_y_directions(self) -> None:
+        """Regress the high-clearance pose that stalled in the stale server."""
+
+        measured = {
+            "shoulder_pan": -0.5274725274725275,
+            "shoulder_lift": -34.37362637362637,
+            "elbow_flex": -4.43956043956044,
+            "wrist_flex": 86.98901098901099,
+            "wrist_roll": -0.3956043956043956,
+            "gripper": 21.467764060356654,
+        }
+        for direction in (-1.0, 1.0):
+            with self.subTest(direction=direction):
+                controller = InteractiveController(
+                    self.resolver,
+                    JointChordLimiter(
+                        ARM_JOINT_NAMES,
+                        max_speed=10.0,
+                        max_acceleration=20.0,
+                    ),
+                    JawTargetIntegrator(
+                        open_endpoint_units=100.0,
+                        close_endpoint_units=0.0,
+                        max_speed_units_s=20.0,
+                        max_acceleration_units_s2=40.0,
+                        initial_position=measured["gripper"],
+                    ),
+                )
+                controller.initialize(measured)
+                before_y = controller.accepted_target.position_W_m[1]
+
+                decision = controller.step(
+                    fresh_intent(
+                        translation_velocity_W_m_s=(
+                            0.0,
+                            direction * 0.040,
+                            0.0,
+                        )
+                    ),
+                    measured=measured,
+                    dt_s=0.25,
+                    dispatch=lambda action: dict(action),
+                )
+
+                self.assertEqual(decision.reason_code, ReasonCode.OK)
+                self.assertAlmostEqual(
+                    decision.resolved_pose.joint_positions_deg["wrist_roll"],
+                    measured["wrist_roll"],
+                    places=9,
+                )
+                moved_y = controller.accepted_target.position_W_m[1] - before_y
+                self.assertGreater(direction * moved_y, 0.0)
+                self.assertEqual(
+                    controller.pending_translation_W_m,
+                    (0.0, 0.0, 0.0),
+                )
+
+    def test_extreme_orientation_accepts_maximum_positive_xy_with_deep_backoff(self) -> None:
+        """A large maximum-profile tick must find the valid sub-mm step."""
+
+        measured = {
+            "shoulder_pan": 6.153846153846154,
+            "shoulder_lift": -61.714285714285715,
+            "elbow_flex": 57.18681318681319,
+            "wrist_flex": 72.74725274725274,
+            "wrist_roll": -152.04395604395606,
+            "gripper": 21.467764060356654,
+        }
+        for axis in (0, 1):
+            with self.subTest(axis=axis):
+                controller = InteractiveController(
+                    self.resolver,
+                    JointChordLimiter(
+                        ARM_JOINT_NAMES,
+                        max_speed=10.0,
+                        max_acceleration=20.0,
+                    ),
+                    JawTargetIntegrator(
+                        open_endpoint_units=100.0,
+                        close_endpoint_units=0.0,
+                        max_speed_units_s=20.0,
+                        max_acceleration_units_s2=40.0,
+                        initial_position=measured["gripper"],
+                    ),
+                )
+                controller.initialize(measured)
+                before = controller.accepted_target.position_W_m[axis]
+                velocity = [0.0, 0.0, 0.0]
+                velocity[axis] = 0.080
+
+                decision = controller.step(
+                    fresh_intent(
+                        translation_velocity_W_m_s=tuple(velocity),
+                        profile=JogProfileName.MAXIMUM,
+                    ),
+                    measured=measured,
+                    dt_s=0.25,
+                    dispatch=lambda action: dict(action),
+                )
+
+                self.assertEqual(decision.reason_code, ReasonCode.OK)
+                self.assertAlmostEqual(
+                    decision.resolved_pose.joint_positions_deg["wrist_roll"],
+                    measured["wrist_roll"],
+                    places=9,
+                )
+                self.assertGreater(
+                    controller.accepted_target.position_W_m[axis], before
+                )
+                self.assertEqual(
+                    controller.pending_translation_W_m,
+                    (0.0, 0.0, 0.0),
+                )
+
 
 class MuJoCoSessionTests(unittest.TestCase):
     @classmethod
@@ -1101,19 +1535,26 @@ class InteractiveServerTests(unittest.TestCase):
             styles_css = client.get("/styles.css").text
             self.assertNotIn("window.confirm(", app_js)
             self.assertNotIn("Type ARM SO101", app_js)
-            self.assertIn('send({ type: "arm", confirmed: true })', app_js)
+            self.assertIn('latest?.armed ? "disarm" : "arm"', app_js)
+            self.assertNotIn('id="disarm"', page.text)
             self.assertIn('id="move-home"', page.text)
             self.assertIn('id="move-partial-home"', page.text)
             self.assertIn('id="move-fold"', page.text)
             self.assertIn('id="control-roll-card"', page.text)
             self.assertIn('id="keyboard-control-panel"', page.text)
-            self.assertIn("hold Shift = maximum", page.text)
-            self.assertIn("[ / \\ / ] fixed views", page.text)
+            self.assertIn("hold Shift = level 5", page.text)
+            self.assertIn("R / E / T · −90° / +90° / 0° views", page.text)
+            self.assertIn("J / K · −X / +X", page.text)
+            self.assertIn("D / F · +Z / −Z", page.text)
+            self.assertIn("[ / ] · close / open", page.text)
+            self.assertNotIn("MOVE POINT DOWN", app_js)
+            self.assertNotIn("MOVE CAMERA LEVEL", app_js)
+            self.assertIn('id="roll-view-hint"', page.text)
             self.assertNotIn('id="wrist-roll-minus-card"', page.text)
             self.assertIn(".health-overloaded, .health-stalled", styles_css)
             self.assertIn("color: #fff7f7", styles_css)
-            self.assertIn('event.code === "KeyH"', app_js)
-            self.assertIn('held.has("ShiftLeft")', app_js)
+            self.assertIn('event.code === "Space" || event.code === "KeyN"', app_js)
+            self.assertIn('event.code === "Enter"', app_js)
             self.assertIn('sequenced("heartbeat", { focus: visible, visible })', app_js)
             self.assertNotIn("document.hasFocus()", app_js)
             self.assertIn('{ capture: true }', app_js)
@@ -1122,8 +1563,13 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertNotIn("MOVE WRIST ROLL", app_js)
             self.assertNotIn('id="control-deadman"', page.text)
             self.assertNotIn("Left Shift = deadman", page.text)
+            self.assertNotIn('setToggleCard("toggle-down"', app_js)
             self.assertIn("state.profile_boosted", app_js)
-            self.assertIn("(Shift max)", app_js)
+            self.assertIn("(Shift level 5)", app_js)
+            self.assertIn('"Digit4", "Digit5"', app_js)
+            self.assertIn("state.measured_joints?.wrist_roll", app_js)
+            self.assertIn("wrist_roll_limits_deg", app_js)
+            self.assertIn('" unavailable"', app_js)
             self.assertNotIn('CONNECTED · HEALTH UNVALIDATED', app_js)
             self.assertIn('effectiveState === "NORMAL" ? "CONNECTED"', app_js)
             self.assertIn('rawMetric("Position"', app_js)

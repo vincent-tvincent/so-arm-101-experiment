@@ -28,6 +28,28 @@ from .observation import (
 LOGGER = logging.getLogger(__name__)
 
 
+def _recoverable_camera_read_failure(exc: BaseException) -> bool:
+    """Return whether reconnecting the same role can recover this read fault.
+
+    LeRobot's OpenCV backend has two distinct stalled-capture modes: its read
+    thread can terminate, or the thread can remain alive while its buffered
+    frame timestamp stops advancing. The latter raises ``TimeoutError`` from
+    ``read_latest()`` and previously never entered the reconnect path.
+    """
+
+    detail = str(exc).lower()
+    return any(
+        marker in detail
+        for marker in (
+            "read thread is not running",
+            "latest frame is too old",
+            "timed out waiting for frame",
+            "has not captured any frames yet",
+            "exceeded maximum consecutive read failures",
+        )
+    )
+
+
 class IOCommandKind(str, Enum):
     CONNECT = "connect"
     DESCRIBE = "describe"
@@ -114,6 +136,7 @@ class HardwareIOExecutor:
         self._write_sequence = 0
         self._telemetry_sequence = 0
         self._camera_sequences: dict[str, int] = {}
+        self._camera_recovery_after_ns: dict[str, int] = {}
         self.motion_lease = MotionLease()
 
     @property
@@ -357,8 +380,54 @@ class HardwareIOExecutor:
                     try:
                         image = camera.read_latest()
                     except Exception as exc:
-                        camera_errors[str(role)] = f"{type(exc).__name__}: {exc}"
-                        continue
+                        role_name = str(role)
+                        detail = f"{type(exc).__name__}: {exc}"
+                        # The official OpenCVCamera capture can either stop its
+                        # thread or leave it alive with a permanently stale
+                        # frame after a transient USB/AVFoundation failure.
+                        # Reconnect only that role, with a cooldown, while
+                        # leaving the motor bus, peer camera, motion lease, and
+                        # torque untouched.
+                        recoverable = _recoverable_camera_read_failure(exc)
+                        self_recovering = bool(
+                            getattr(camera, "manages_own_recovery", False)
+                        )
+                        now_ns = self._clock_ns()
+                        motion_owner = self.motion_lease.snapshot().owner
+                        if (
+                            recoverable
+                            and not self_recovering
+                            and motion_owner is None
+                            and now_ns >= self._camera_recovery_after_ns.get(role_name, 0)
+                        ):
+                            self._camera_recovery_after_ns[role_name] = now_ns + int(5e9)
+                            try:
+                                if bool(getattr(camera, "is_connected", False)) or getattr(
+                                    camera, "thread", None
+                                ) is not None:
+                                    camera.disconnect()
+                                camera.connect()
+                                image = camera.read_latest()
+                                LOGGER.warning(
+                                    "Recovered %s camera after capture stalled; torque was unchanged",
+                                    role_name,
+                                )
+                            except Exception as recovery_exc:
+                                camera_errors[role_name] = (
+                                    f"{detail}; reconnect failed: "
+                                    f"{type(recovery_exc).__name__}: {recovery_exc}"
+                                )
+                                continue
+                        else:
+                            if recoverable and self_recovering:
+                                detail += "; camera read thread is reopening capture independently"
+                            elif recoverable and motion_owner is not None:
+                                detail += (
+                                    "; automatic reconnect deferred while arm motion "
+                                    "is enabled; use Apply for this camera to retry"
+                                )
+                            camera_errors[role_name] = detail
+                            continue
                     raw[role] = image
                     camera_items.append((role, image))
             else:
@@ -416,6 +485,11 @@ class HardwareIOExecutor:
                 old_camera.disconnect()
             try:
                 new_camera.connect()
+                # Treat replacement as a transaction: do not discard the old
+                # role assignment until the replacement has produced a frame.
+                # OpenCVCamera.connect() warms up by default, while this read
+                # also covers compatible camera implementations used here.
+                new_camera.read_latest()
             except BaseException:
                 if bool(getattr(new_camera, "is_connected", False)) or getattr(
                     new_camera, "thread", None
@@ -438,9 +512,31 @@ class HardwareIOExecutor:
                 bool(getattr(old_camera, "is_connected", False))
                 or getattr(old_camera, "thread", None) is not None
             ):
-                old_camera.disconnect()
+                try:
+                    old_camera.disconnect()
+                except BaseException:
+                    # Do not leak the newly opened camera or publish a role
+                    # change when the previous source could not be closed.
+                    try:
+                        new_camera.disconnect()
+                    except BaseException as cleanup_error:
+                        LOGGER.error(
+                            "Failed to clean up replacement after old-camera disconnect failure: %s",
+                            cleanup_error,
+                        )
+                    if not bool(getattr(old_camera, "is_connected", False)):
+                        try:
+                            old_camera.connect()
+                        except BaseException as recovery_error:
+                            LOGGER.error(
+                                "Failed to restore %s camera after disconnect failure: %s",
+                                role,
+                                recovery_error,
+                            )
+                    raise
             robot.cameras[role] = new_camera
             self._camera_sequences[role] = 0
+            self._camera_recovery_after_ns.pop(role, None)
             return None
         if request.kind is IOCommandKind.DISPATCH:
             payload = request.payload

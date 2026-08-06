@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import tempfile
 import threading
@@ -8,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -317,12 +319,176 @@ class HardwareExecutorTests(unittest.TestCase):
         self.assertIn("read thread is not running", degraded.camera_errors["global"])
 
         replacement = Camera(3)
+        torque_events_before = [event for _, event in calls if event.startswith("torque:")]
         executor.submit_camera_reconfiguration("global", lambda: replacement).result(timeout=1)
         recovered = executor.submit_observation().result(timeout=1)
         self.assertEqual(set(recovered.cameras), {"global", "wrist"})
         self.assertIs(robot.cameras["wrist"], original_wrist)
         self.assertEqual(original_wrist.disconnect_count, 0)
         self.assertEqual([event for _, event in calls].count("connect"), 1)
+        self.assertEqual(
+            [event for _, event in calls if event.startswith("torque:")],
+            torque_events_before,
+        )
+
+        failed_replacement = Camera(4, fails=True)
+        with self.assertRaisesRegex(RuntimeError, "read thread is not running"):
+            executor.submit_camera_reconfiguration(
+                "global", lambda: failed_replacement
+            ).result(timeout=1)
+        self.assertIs(robot.cameras["global"], replacement)
+        executor.close()
+
+    def test_stopped_camera_read_thread_reconnects_without_torque_change(self):
+        calls = []
+
+        class FlakyCamera:
+            use_rgb = True
+            index_or_path = 2
+            thread = None
+
+            def __init__(self):
+                self.is_connected = False
+                self.connect_count = 0
+
+            def connect(self):
+                self.connect_count += 1
+                self.is_connected = True
+
+            def disconnect(self):
+                self.is_connected = False
+
+            def read_latest(self):
+                if self.connect_count < 2:
+                    raise RuntimeError("read thread is not running")
+                return np.zeros((4, 4, 3), dtype=np.uint8)
+
+        class Robot(_FakeRobot):
+            def __init__(self):
+                super().__init__(calls)
+                self.cameras = {"wrist": FlakyCamera()}
+
+            def connect(self, calibrate=False):
+                calls.append((threading.get_ident(), "connect"))
+                self.cameras["wrist"].connect()
+
+        robot = Robot()
+        executor = HardwareIOExecutor(lambda: robot)
+        executor.connect(connection_confirmed=True)
+        torque_events_before = [event for _, event in calls if event.startswith("torque:")]
+
+        observation = executor.submit_observation().result(timeout=1)
+
+        self.assertIn("wrist", observation.cameras)
+        self.assertNotIn("wrist", observation.camera_errors)
+        self.assertEqual(robot.cameras["wrist"].connect_count, 2)
+        self.assertEqual(
+            [event for _, event in calls if event.startswith("torque:")],
+            torque_events_before,
+        )
+        executor.close()
+
+    def test_stale_camera_frame_reconnects_without_torque_change(self):
+        calls = []
+
+        class StaleCamera:
+            use_rgb = True
+            index_or_path = 2
+            thread = object()
+
+            def __init__(self):
+                self.is_connected = False
+                self.connect_count = 0
+
+            def connect(self):
+                self.connect_count += 1
+                self.is_connected = True
+
+            def disconnect(self):
+                self.is_connected = False
+
+            def read_latest(self):
+                if self.connect_count < 2:
+                    raise TimeoutError(
+                        "OpenCVCamera(2) latest frame is too old: "
+                        "6767.1 ms (max allowed: 500 ms)"
+                    )
+                return np.zeros((4, 4, 3), dtype=np.uint8)
+
+        class Robot(_FakeRobot):
+            def __init__(self):
+                super().__init__(calls)
+                self.cameras = {"wrist": StaleCamera()}
+
+            def connect(self, calibrate=False):
+                calls.append((threading.get_ident(), "connect"))
+                self.cameras["wrist"].connect()
+
+        robot = Robot()
+        executor = HardwareIOExecutor(lambda: robot)
+        executor.connect(connection_confirmed=True)
+        torque_events_before = [
+            event for _, event in calls if event.startswith("torque:")
+        ]
+
+        observation = executor.submit_observation().result(timeout=1)
+
+        self.assertIn("wrist", observation.cameras)
+        self.assertNotIn("wrist", observation.camera_errors)
+        self.assertEqual(robot.cameras["wrist"].connect_count, 2)
+        self.assertEqual(
+            [event for _, event in calls if event.startswith("torque:")],
+            torque_events_before,
+        )
+        executor.close()
+
+    def test_active_motion_defers_camera_reconnect_without_blocking_joints(self):
+        calls = []
+
+        class StalledCamera:
+            use_rgb = True
+            index_or_path = 2
+            thread = object()
+
+            def __init__(self):
+                self.is_connected = False
+                self.connect_count = 0
+
+            def connect(self):
+                self.connect_count += 1
+                self.is_connected = True
+
+            def disconnect(self):
+                self.is_connected = False
+
+            def read_latest(self):
+                raise TimeoutError(
+                    "OpenCVCamera(2) latest frame is too old: "
+                    "6767.1 ms (max allowed: 500 ms)"
+                )
+
+        class Robot(_FakeRobot):
+            def __init__(self):
+                super().__init__(calls)
+                self.cameras = {"wrist": StalledCamera()}
+
+            def connect(self, calibrate=False):
+                calls.append((threading.get_ident(), "connect"))
+                self.cameras["wrist"].connect()
+
+        robot = Robot()
+        executor = HardwareIOExecutor(lambda: robot)
+        executor.connect(connection_confirmed=True)
+        executor.acquire_motion("live_teleop")
+        started = time.monotonic()
+
+        observation = executor.submit_observation().result(timeout=1)
+
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(set(observation.joint_positions), set(ALL_JOINT_NAMES))
+        self.assertNotIn("wrist", observation.cameras)
+        self.assertIn("automatic reconnect deferred", observation.camera_errors["wrist"])
+        self.assertEqual(robot.cameras["wrist"].connect_count, 1)
         executor.close()
 
     def test_failed_connect_disables_torque_and_closes_partial_bus(self):
@@ -368,7 +534,7 @@ class PhysicalSnapshotTests(unittest.TestCase):
         self.assertEqual(runtime._last_decision["reason_code"], "IO_TIMEOUT")
         self.assertIn("Torque remains enabled", runtime._last_decision["message"])
 
-    def test_session_fold_always_commands_shoulder_back(self):
+    def test_session_fold_is_fixed_operator_captured_pose(self):
         startup = {
             "shoulder_pan": 11.0,
             "shoulder_lift": -50.0,
@@ -380,8 +546,10 @@ class PhysicalSnapshotTests(unittest.TestCase):
         target = _session_fold_target(startup)
 
         self.assertEqual(target["shoulder_lift"], FOLD_SHOULDER_LIFT_DEG)
-        for joint in ("shoulder_pan", "elbow_flex", "wrist_flex", "wrist_roll"):
-            self.assertEqual(target[joint], startup[joint])
+        self.assertAlmostEqual(target["shoulder_pan"], -0.7032967032967034)
+        self.assertAlmostEqual(target["elbow_flex"], 95.25274725274726)
+        self.assertAlmostEqual(target["wrist_flex"], 74.85714285714286)
+        self.assertAlmostEqual(target["wrist_roll"], -0.9230769230769231)
         self.assertEqual(startup["shoulder_lift"], -50.0)
 
     def test_browser_disconnect_stops_input_without_disabling_torque(self):
@@ -409,7 +577,7 @@ class PhysicalSnapshotTests(unittest.TestCase):
         self.assertEqual(runtime._last_decision["reason_code"], "INPUT_INACTIVE")
         self.assertIn("torque remains enabled", runtime._last_decision["message"])
 
-    def test_wrist_view_authorization_uses_one_click_without_deadman(self):
+    def test_wrist_view_shortcuts_use_one_click_and_removed_locks_are_rejected(self):
         runtime = object.__new__(PhysicalRuntime)
         runtime._control_client_id = "browser"
         runtime._armed = True
@@ -417,19 +585,37 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime.router = SimpleNamespace(input_is_fresh=lambda: True)
         runtime._authorized_transition = None
 
-        runtime.handle_control_message(
-            "browser",
-            {
-                "type": "authorize_transition",
-                "event": "wrist_roll_reference_plus_90",
-                "confirmed": True,
-            },
-        )
-        self.assertEqual(
-            runtime._authorized_transition[0],
+        for event in (
+            DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
+            DiscreteEvent.WRIST_ROLL_REFERENCE,
             DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
-        )
-        self.assertEqual(len(runtime._authorized_transition), 2)
+        ):
+            runtime.handle_control_message(
+                "browser",
+                {
+                    "type": "authorize_transition",
+                    "event": event.value,
+                    "confirmed": True,
+                },
+            )
+            self.assertEqual(runtime._authorized_transition[0], event)
+            self.assertEqual(len(runtime._authorized_transition), 2)
+
+        for removed_event in (
+            DiscreteEvent.ALIGN_STRAIGHT_DOWN,
+            DiscreteEvent.TOGGLE_DOWN_LOCK,
+            DiscreteEvent.ALIGN_CAMERA_PLANE,
+            DiscreteEvent.TOGGLE_CAMERA_LOCK,
+        ):
+            with self.assertRaises(PermissionError):
+                runtime.handle_control_message(
+                    "browser",
+                    {
+                        "type": "authorize_transition",
+                        "event": removed_event.value,
+                        "confirmed": True,
+                    },
+                )
 
         runtime._authorized_transition = None
         with self.assertRaises(PermissionError):
@@ -457,6 +643,7 @@ class PhysicalSnapshotTests(unittest.TestCase):
             backend="physical",
             camera_errors={"global": "RuntimeError: stopped"},
         )
+        runtime._display_cameras = {}
         runtime.controller = SimpleNamespace(accepted_target=None)
         runtime.router = SimpleNamespace(
             input_is_fresh=lambda: True,
@@ -492,6 +679,87 @@ class PhysicalSnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot["wrist_roll_reference_deg"], 17.0)
         json.dumps(snapshot, allow_nan=False)
 
+    def test_role_local_camera_change_holds_motion_without_disabling_torque(self):
+        def resolved(value):
+            future = concurrent.futures.Future()
+            future.set_result(value)
+            return future
+
+        observation = ObservationEnvelope(
+            sequence=2,
+            read_started_monotonic_ns=10,
+            read_complete_monotonic_ns=20,
+            joint_positions=joint_pose(),
+            raw_observation={},
+            cameras={"global": SimpleNamespace(image=np.zeros((2, 2, 3)))},
+            backend="physical",
+        )
+
+        class Executor:
+            def __init__(self):
+                self.invalidations = 0
+
+            def invalidate_motion_epoch_and_purge(self):
+                self.invalidations += 1
+
+            def acquire_motion(self, owner):
+                self.owner = owner
+                return 9
+
+            def submit_camera_reconfiguration(self, role, factory, priority=0):
+                self.role = role
+                self.factory = factory
+                return resolved(None)
+
+            def submit_observation(self, priority=0):
+                return resolved(observation)
+
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._state_lock = threading.RLock()
+        runtime._input_lock = threading.Lock()
+        runtime._control_client_id = "browser"
+        runtime._armed = True
+        runtime._lease_epoch = 3
+        runtime._active_transition = object()
+        runtime._latest_observation = observation
+        runtime._display_cameras = {}
+        runtime.controller = SimpleNamespace(initialize=lambda _pose: None)
+        runtime.router = SimpleNamespace(clear=lambda: None)
+        runtime.executor = Executor()
+        runtime.camera_catalog = (
+            {"key": "opencv-0", "index": 0, "name": "old global"},
+            {"key": "opencv-1", "index": 1, "name": "wrist"},
+            {"key": "opencv-2", "index": 2, "name": "new global"},
+        )
+        runtime.camera_resolution_options = (
+            {"key": "640x480", "width": 640, "height": 480},
+        )
+        runtime.camera_selection = {"global": "opencv-0", "wrist": "opencv-1"}
+        runtime.camera_resolution_selection = {
+            "global": "640x480",
+            "wrist": "640x480",
+        }
+        runtime.camera_assignments = {}
+        runtime._last_decision = None
+
+        with patch(
+            "so101_motion.interactive.physical_runtime.make_official_camera_factory",
+            return_value=lambda: object(),
+        ):
+            runtime.reconfigure_camera(
+                "browser",
+                role="global",
+                source_key="opencv-2",
+                resolution_key="640x480",
+            )
+
+        self.assertTrue(runtime._armed)
+        self.assertEqual(runtime._lease_epoch, 9)
+        self.assertEqual(runtime.executor.invalidations, 1)
+        self.assertEqual(runtime.camera_selection["global"], "opencv-2")
+        self.assertIsNone(runtime._active_transition)
+        self.assertEqual(runtime._last_decision["reason_code"], "CAMERA_RECONFIGURED")
+
 
 class CameraBootstrapTests(unittest.TestCase):
     DEVICES = [
@@ -517,9 +785,9 @@ class CameraBootstrapTests(unittest.TestCase):
         args = _parser().parse_args(["--serial-port=/dev/null"])
         self.assertIsNone(args.scene)
 
-    def test_resolution_defaults_use_common_mode_and_native_is_supported(self):
+    def test_verified_resolution_defaults_and_native_is_supported(self):
         args = _parser().parse_args(["--serial-port=/dev/null"])
-        self.assertEqual(args.global_resolution, "640x480")
+        self.assertEqual(args.global_resolution, "640x360")
         self.assertEqual(args.wrist_resolution, "640x480")
         catalog = _camera_catalog(self.DEVICES)
         native = _selected_device_config(
@@ -530,6 +798,20 @@ class CameraBootstrapTests(unittest.TestCase):
         )
         self.assertIsNone(native.width)
         self.assertIsNone(native.height)
+
+    def test_avfoundation_does_not_force_unsupported_mjpg(self):
+        catalog = _camera_catalog(self.DEVICES)
+        with patch(
+            "so101_motion.interactive.physical_runtime.sys.platform", "darwin"
+        ):
+            wrist = _selected_device_config(
+                dict(catalog[2]),
+                role="wrist",
+                verified_fps=30,
+                resolution_key="1920x1080",
+            )
+
+        self.assertIsNone(wrist.fourcc)
 
     def test_catalog_uses_neutral_opencv_indices_without_probe_results(self):
         catalog = _camera_catalog(self.DEVICES)
@@ -552,6 +834,8 @@ class CameraBootstrapTests(unittest.TestCase):
         )
         self.assertEqual((global_camera.index, global_camera.width, global_camera.height), (1, 640, 360))
         self.assertEqual((wrist_camera.index, wrist_camera.width, wrist_camera.height), (2, 1920, 1080))
+        self.assertEqual(global_camera.fps, 30)
+        self.assertEqual(wrist_camera.fps, 25)
 
     def test_metadata_enumeration_excludes_screen_and_desk_view_without_opening(self):
         slots = _metadata_only_camera_slots(
@@ -725,7 +1009,7 @@ class CameraBootstrapTests(unittest.TestCase):
         ]
         self.assertIn("Reading initial camera frames...", messages)
 
-    def test_connected_runtime_can_be_replaced_with_new_camera_assignment(self):
+    def test_stale_connect_message_cannot_close_connected_runtime(self):
         catalog = _camera_catalog(self.DEVICES)
         built = []
 
@@ -795,66 +1079,23 @@ class CameraBootstrapTests(unittest.TestCase):
             while bootstrap.snapshot()["camera_setup_connecting"]:
                 await asyncio.sleep(0.01)
 
-            bootstrap.handle_control_message(
-                "browser",
-                {
-                    "type": "connect_hardware",
-                    "global_camera_key": "opencv-2",
-                    "wrist_camera_key": "opencv-0",
-                    "global_camera_resolution": "640x480",
-                    "wrist_camera_resolution": "native",
-                },
-            )
-            while len(built) < 2:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("replacement assignment did not connect")
-                await asyncio.sleep(0.01)
-            while bootstrap.snapshot()["camera_setup_connecting"]:
-                await asyncio.sleep(0.01)
-
-            self.assertTrue(built[0].closed)
-            self.assertEqual(
-                built[1].selection,
-                {"global": "opencv-2", "wrist": "opencv-0"},
-            )
-            self.assertEqual(
-                built[1].resolutions,
-                {"global": "640x480", "wrist": "native"},
-            )
-            self.assertEqual(built[1].registered, ["browser"])
-            self.assertEqual(
-                bootstrap.render_jpeg(
-                    "global", expected_source="opencv-2"
-                ),
-                b"global",
-            )
-            with self.assertRaises(KeyError):
-                bootstrap.render_jpeg(
-                    "global", expected_source="opencv-0"
+            with self.assertRaisesRegex(ValueError, "already connected"):
+                bootstrap.handle_control_message(
+                    "browser",
+                    {
+                        "type": "connect_hardware",
+                        "global_camera_key": "opencv-2",
+                        "wrist_camera_key": "opencv-0",
+                        "global_camera_resolution": "1280x720",
+                        "wrist_camera_resolution": "native",
+                    },
                 )
-
-            bootstrap.handle_control_message(
-                "browser",
-                {
-                    "type": "connect_hardware",
-                    "global_camera_key": "opencv-2",
-                    "wrist_camera_key": "opencv-0",
-                    "global_camera_resolution": "1280x720",
-                    "wrist_camera_resolution": "native",
-                },
-            )
-            deadline = time.monotonic() + 2.0
-            while len(built) < 3:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("resolution-only replacement did not connect")
-                await asyncio.sleep(0.01)
-            while bootstrap.snapshot()["camera_setup_connecting"]:
-                await asyncio.sleep(0.01)
-            self.assertTrue(built[1].closed)
-            self.assertEqual(built[2].selection, built[1].selection)
+            await asyncio.sleep(0.15)
+            self.assertEqual(len(built), 1)
+            self.assertFalse(built[0].closed)
             self.assertEqual(
-                built[2].resolutions,
-                {"global": "1280x720", "wrist": "native"},
+                bootstrap.render_jpeg("global", expected_source="opencv-0"),
+                b"global",
             )
             bootstrap.close()
             await task

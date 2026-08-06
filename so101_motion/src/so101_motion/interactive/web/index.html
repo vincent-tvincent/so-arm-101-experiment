@@ -49,8 +49,7 @@
           <div class="panel-title controller-title">
             <div><h2>Controller and actuators</h2><span id="armed">Disarmed</span></div>
             <div class="controller-actions">
-              <button id="arm" type="button">Enable torque</button>
-              <button id="disarm" type="button" class="secondary">Disable torque</button>
+              <button id="arm" type="button" class="torque-toggle" aria-pressed="false">Torque disabled · Enter</button>
               <button id="move-home" type="button">Move to home</button>
               <button id="move-partial-home" type="button" class="secondary">Partial home (keep wrist/jaw)</button>
               <button id="move-fold" type="button" class="secondary">Move to fold</button>
@@ -63,20 +62,18 @@
         <article id="keyboard-control-panel" class="panel key-panel" tabindex="0" aria-label="Keyboard robot control">
           <div class="panel-title"><h2>Focused keyboard control</h2><span>Active while this control tab is visible</span></div>
           <div class="keys" id="keys">
-            <kbd data-codes="KeyW KeyS"><span>X position <b id="control-x">—</b></span><small>W / S · +X / −X</small></kbd>
-            <kbd data-codes="KeyA KeyD"><span>Y position <b id="control-y">—</b></span><small>A / D · +Y / −Y</small></kbd>
-            <kbd data-codes="KeyQ KeyE"><span>Z position <b id="control-z">—</b></span><small>Q / E · +Z / −Z</small></kbd>
-            <kbd id="control-elevation-card" data-codes="KeyI KeyK"><span>Elevation <b id="control-elevation">—</b></span><small>I / K · up / down</small></kbd>
-            <kbd id="control-roll-card" data-codes="KeyJ KeyL BracketLeft Backslash BracketRight"><span>Wrist roll <b id="control-roll">—</b></span><small><span id="roll-jog-hint">J / L · − / +</span> · [ / \ / ] fixed views</small></kbd>
-            <kbd data-codes="KeyU KeyO"><span>Jaw opening <b id="control-jaw">—</b></span><small>U / O · close / open</small></kbd>
-            <kbd id="toggle-position" class="toggle-control" data-codes="KeyM"><span>Position only <b>OFF</b></span><small>M · toggle</small></kbd>
-            <kbd id="toggle-down" class="toggle-control" data-codes="KeyR"><span>Downward lock <b>OFF</b></span><small>R · toggle</small></kbd>
-            <kbd id="toggle-camera" class="toggle-control" data-codes="KeyT"><span>Camera-plane lock <b>OFF</b></span><small>T · toggle</small></kbd>
-            <kbd id="control-speed" data-codes="Digit1 Digit2 Digit3 ShiftLeft"><span>Jog speed profile <b>—</b></span><small>1 / 2 / 3 · hold Shift = maximum</small></kbd>
-            <kbd data-codes="Escape"><span>Stop motion <b>READY</b></span><small>Esc · abort</small></kbd>
+            <kbd class="key-span-4" data-codes="KeyJ KeyK"><span>X position <b id="control-x">—</b></span><small>J / K · −X / +X</small></kbd>
+            <kbd class="key-span-4" data-codes="KeyH KeyL"><span>Y position <b id="control-y">—</b></span><small>H / L · +Y / −Y</small></kbd>
+            <kbd class="key-span-4" data-codes="KeyD KeyF"><span>Z position <b id="control-z">—</b></span><small>D / F · +Z / −Z</small></kbd>
+            <kbd id="control-elevation-card" class="key-span-4" data-codes="KeyU KeyI"><span>Elevation <b id="control-elevation">—</b></span><small>U / I · up / down</small></kbd>
+            <kbd id="control-roll-card" class="key-span-4" data-codes="KeyS KeyG KeyR KeyE KeyT"><span>Wrist roll <b id="control-roll">—</b></span><small><span id="roll-jog-hint">S / G · wrist roll + / −</span><br><span id="roll-view-hint">R / E / T · −90° / +90° / 0° views</span></small></kbd>
+            <kbd class="key-span-4" data-codes="BracketLeft BracketRight"><span>Jaw opening <b id="control-jaw">—</b></span><small>[ / ] · close / open</small></kbd>
+            <kbd id="toggle-position" class="toggle-control key-span-4" data-codes="Tab"><span>Position only <b>OFF</b></span><small>Tab · toggle</small></kbd>
+            <kbd id="control-speed" class="key-span-4" data-codes="Digit1 Digit2 Digit3 Digit4 Digit5 ShiftLeft"><span>Jog speed profile <b>—</b></span><small>1 / 2 / 3 / 4 / 5 · hold Shift = level 5</small></kbd>
+            <kbd class="key-span-4" data-codes="Escape"><span>Stop motion <b>READY</b></span><small>Esc · abort</small></kbd>
           </div>
-          <p class="key-help"><strong>[ / \ / ]</strong> fixed wrist views · <strong>H</strong> partial home · <strong>Shift+H</strong> full home · <strong>Ctrl+F</strong> fold</p>
-          <p class="key-help muted"><strong>Space</strong> critical point · <strong>G</strong> generate · <strong>↑/↓</strong> select · <strong>V</strong> replay simulation</p>
+          <p class="key-help"><strong>R / E / T</strong> wrist views · <strong>Space</strong> partial home · <strong>N</strong> full home · <strong>M</strong> fold · <strong>Enter</strong> torque</p>
+          <p class="key-help muted"><strong>X</strong> critical point · <strong>B</strong> generate · <strong>↑/↓</strong> select · <strong>V</strong> replay simulation</p>
         </article>
       </section>
 

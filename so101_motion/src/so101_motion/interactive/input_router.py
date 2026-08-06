@@ -20,21 +20,33 @@ from .models import (
 DEFAULT_PROFILES: Mapping[JogProfileName, JogProfile] = {
     JogProfileName.FINE: JogProfile(
         JogProfileName.FINE,
-        xyz_speed_m_s=0.005,
-        orientation_speed_rad_s=math.radians(5.0),
-        jaw_speed_units_s=5.0,
+        xyz_speed_m_s=0.015,
+        orientation_speed_rad_s=math.radians(10.0),
+        jaw_speed_units_s=10.0,
     ),
     JogProfileName.NORMAL: JogProfile(
         JogProfileName.NORMAL,
-        xyz_speed_m_s=0.020,
-        orientation_speed_rad_s=math.radians(15.0),
-        jaw_speed_units_s=20.0,
+        xyz_speed_m_s=0.040,
+        orientation_speed_rad_s=math.radians(25.0),
+        jaw_speed_units_s=30.0,
     ),
     JogProfileName.COARSE: JogProfile(
         JogProfileName.COARSE,
-        xyz_speed_m_s=0.040,
-        orientation_speed_rad_s=math.radians(25.0),
-        jaw_speed_units_s=40.0,
+        xyz_speed_m_s=0.080,
+        orientation_speed_rad_s=math.radians(45.0),
+        jaw_speed_units_s=60.0,
+    ),
+    JogProfileName.FAST: JogProfile(
+        JogProfileName.FAST,
+        xyz_speed_m_s=0.120,
+        orientation_speed_rad_s=math.radians(70.0),
+        jaw_speed_units_s=90.0,
+    ),
+    JogProfileName.MAXIMUM: JogProfile(
+        JogProfileName.MAXIMUM,
+        xyz_speed_m_s=0.160,
+        orientation_speed_rad_s=math.radians(100.0),
+        jaw_speed_units_s=120.0,
     ),
 }
 
@@ -43,35 +55,36 @@ _PROFILE_KEYS = {
     "Digit1": JogProfileName.FINE,
     "Digit2": JogProfileName.NORMAL,
     "Digit3": JogProfileName.COARSE,
+    "Digit4": JogProfileName.FAST,
+    "Digit5": JogProfileName.MAXIMUM,
 }
 
 _MOTION_KEYS = {
-    "KeyW",
-    "KeyA",
-    "KeyS",
     "KeyD",
-    "KeyQ",
-    "KeyE",
-    "KeyI",
-    "KeyK",
+    "KeyF",
+    "KeyS",
+    "KeyG",
+    "KeyH",
     "KeyJ",
+    "KeyK",
     "KeyL",
     "KeyU",
-    "KeyO",
+    "KeyI",
+    "BracketLeft",
+    "BracketRight",
 }
 
 _EVENT_KEYS = {
-    "KeyM": DiscreteEvent.TOGGLE_POSITION_ONLY,
-    "KeyP": DiscreteEvent.ALIGN_STRAIGHT_DOWN,
-    "KeyR": DiscreteEvent.TOGGLE_DOWN_LOCK,
-    "KeyC": DiscreteEvent.ALIGN_CAMERA_PLANE,
-    "KeyT": DiscreteEvent.TOGGLE_CAMERA_LOCK,
-    "BracketLeft": DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
-    "Backslash": DiscreteEvent.WRIST_ROLL_REFERENCE,
-    "BracketRight": DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
-    "Space": DiscreteEvent.MARK_CRITICAL_POINT,
+    "Tab": DiscreteEvent.TOGGLE_POSITION_ONLY,
+    "KeyR": DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
+    "KeyE": DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
+    "KeyT": DiscreteEvent.WRIST_ROLL_REFERENCE,
+    "Space": DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
+    "KeyN": DiscreteEvent.REQUEST_HOME,
+    "KeyM": DiscreteEvent.REQUEST_FOLD,
+    "KeyX": DiscreteEvent.MARK_CRITICAL_POINT,
     "Backspace": DiscreteEvent.REMOVE_CRITICAL_POINT,
-    "KeyG": DiscreteEvent.GENERATE_TRAJECTORIES,
+    "KeyB": DiscreteEvent.GENERATE_TRAJECTORIES,
     "ArrowUp": DiscreteEvent.SELECT_PREVIOUS_CANDIDATE,
     "ArrowDown": DiscreteEvent.SELECT_NEXT_CANDIDATE,
     "KeyV": DiscreteEvent.REPLAY_SIMULATION,
@@ -86,7 +99,7 @@ class InputRouterConfig:
     require_deadman: bool = False
     heartbeat_timeout_s: float = 0.250
     control_frame_yaw_rad: float = 0.0
-    default_profile: JogProfileName = JogProfileName.NORMAL
+    default_profile: JogProfileName = JogProfileName.COARSE
 
     def __post_init__(self) -> None:
         if not math.isfinite(float(self.heartbeat_timeout_s)) or self.heartbeat_timeout_s <= 0.0:
@@ -132,14 +145,14 @@ class BrowserInputRouter:
     @property
     def active_profile(self) -> JogProfileName:
         return (
-            JogProfileName.COARSE
+            JogProfileName.MAXIMUM
             if "ShiftLeft" in self._held
             else self._profile
         )
 
     @property
     def selected_profile(self) -> JogProfileName:
-        """Return the persistent 1/2/3 selection without a Shift override."""
+        """Return the persistent 1/2/3/4/5 selection without a Shift override."""
 
         return self._profile
 
@@ -222,14 +235,6 @@ class BrowserInputRouter:
         event = _EVENT_KEYS.get(code)
         if event is not None:
             self._pending_events.append(event)
-        if code == "KeyH":
-            self._pending_events.append(
-                DiscreteEvent.REQUEST_HOME
-                if "ShiftLeft" in self._held
-                else DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST
-            )
-        if code == "KeyF" and "ControlLeft" in self._held:
-            self._pending_events.append(DiscreteEvent.REQUEST_FOLD)
         return True
 
     def key_up(self, code: str, *, sequence: int) -> bool:
@@ -282,9 +287,9 @@ class BrowserInputRouter:
 
         direction_C = np.array(
             [
-                float("KeyW" in active_codes) - float("KeyS" in active_codes),
-                float("KeyA" in active_codes) - float("KeyD" in active_codes),
-                float("KeyQ" in active_codes) - float("KeyE" in active_codes),
+                float("KeyK" in active_codes) - float("KeyJ" in active_codes),
+                float("KeyH" in active_codes) - float("KeyL" in active_codes),
+                float("KeyD" in active_codes) - float("KeyF" in active_codes),
             ],
             dtype=float,
         )
@@ -302,13 +307,17 @@ class BrowserInputRouter:
         )
         translation = rotation_WC @ direction_C * profile.xyz_speed_m_s
         elevation_rate = profile.orientation_speed_rad_s * (
-            float("KeyI" in active_codes) - float("KeyK" in active_codes)
+            float("KeyU" in active_codes) - float("KeyI" in active_codes)
         )
         roll_rate = profile.orientation_speed_rad_s * (
-            float("KeyL" in active_codes) - float("KeyJ" in active_codes)
+            float("KeyS" in active_codes) - float("KeyG" in active_codes)
         )
+        # ``JawTargetIntegrator`` consumes positive velocity as closing.  Keep
+        # the calibrated endpoints (open=100, closed=0) unchanged while using
+        # the requested keyboard layout: [ closes and ] opens.
         jaw_rate = profile.jaw_speed_units_s * (
-            float("KeyU" in active_codes) - float("KeyO" in active_codes)
+            float("BracketLeft" in active_codes)
+            - float("BracketRight" in active_codes)
         )
         if not motion_enabled:
             translation[:] = 0.0

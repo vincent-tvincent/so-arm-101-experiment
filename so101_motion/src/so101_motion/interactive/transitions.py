@@ -25,6 +25,19 @@ SegmentValidator = Callable[[Mapping[str, float], Mapping[str, float]], None]
 LOGGER = logging.getLogger(__name__)
 
 
+def home_wrist_roll_reference_deg(
+    presets: Mapping[str, PresetArtifact],
+) -> float:
+    """Return the fixed camera-view reference defined by the Home preset."""
+
+    if "home" not in presets:
+        raise ValueError("camera-view shortcuts require a Home preset")
+    value = float(presets["home"].joint_positions_deg["wrist_roll"])
+    if not math.isfinite(value):
+        raise ValueError("Home wrist-roll reference must be finite")
+    return value
+
+
 def transition_rejection_reason(exc: Exception) -> ReasonCode:
     """Map transition preflight failures to a stable UI reason code."""
 
@@ -306,6 +319,7 @@ def plan_preset_transition(
     segment_validator: SegmentValidator | None = None,
     preserve_joint_names: tuple[str, ...] = (),
     preserve_gripper: bool = False,
+    limits_override: MotionLimits | None = None,
 ) -> MotionPlan:
     preserve = set(preserve_joint_names)
     unexpected = preserve.difference(ARM_JOINTS)
@@ -357,7 +371,7 @@ def plan_preset_transition(
         {name: float(measured[name]) for name in ARM_JOINTS},
         float(measured["gripper"]),
         waypoints,
-        preset.motion_limits,
+        limits_override or preset.motion_limits,
         metadata={
             "transition": "preset",
             "preset": preset.name,

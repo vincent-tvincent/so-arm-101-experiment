@@ -85,6 +85,11 @@ class PhysicalRuntimeBootstrap:
     ) -> None:
         if client_id != self._control_client_id:
             raise PermissionError("only the control browser can connect hardware")
+        with self._lock:
+            if self._delegate is not None:
+                raise ValueError(
+                    "hardware is already connected; change one camera with its role-local Apply button"
+                )
         selection = {
             "global": str(message.get("global_camera_key", "")),
             "wrist": str(message.get("wrist_camera_key", "")),
@@ -126,31 +131,13 @@ class PhysicalRuntimeBootstrap:
         with self._lock:
             if self._connecting:
                 return
-            if (
-                self._delegate is not None
-                and selection == self._active_selection
-                and resolutions == self._active_resolution_selection
-            ):
-                self._selection = selection
-                self._resolution_selection = resolutions
-                self._last_decision = {
-                    "accepted": True,
-                    "reason_code": "CAMERA_ASSIGNMENT_ACTIVE",
-                    "message": "Those cameras and resolutions are already active.",
-                }
-                return
-            replacing = self._delegate is not None
             self._selection = selection
             self._resolution_selection = resolutions
             self._pending_configuration = (selection, resolutions)
             self._last_decision = {
                 "accepted": True,
-                "reason_code": "REASSIGNING_CAMERAS" if replacing else "CONNECTING",
-                "message": (
-                    "Disarming and reconnecting with the new camera assignments..."
-                    if replacing
-                    else "Connecting the selected cameras and follower; torque will be turned off."
-                ),
+                "reason_code": "CONNECTING",
+                "message": "Connecting the selected cameras and follower; torque will be turned off.",
             }
 
     def report_connection_progress(self, message: str) -> None:

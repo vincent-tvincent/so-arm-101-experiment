@@ -34,9 +34,8 @@ from .telemetry import DISPLAY_NAMES, ServoHealthClassifier, ServoHealthState, S
 from .transitions import (
     ActiveTransition,
     bounded_transition_return,
-    plan_camera_level_transition,
+    home_wrist_roll_reference_deg,
     plan_preset_transition,
-    plan_straight_down_transition,
     plan_wrist_roll_transition,
     transition_rejection_reason,
 )
@@ -57,12 +56,26 @@ DRIVABLE_HOME_POSE_DEG: Mapping[str, float] = {
     "wrist_roll": 0.0,
 }
 
-# The operator-verified folded storage pose on this follower places the
-# shoulder just beyond the URDF's conservative generated-target range. Fold is
-# a preflighted joint-space preset, not a Cartesian IK target. Keep the other
-# four session-captured fold joints, but make the fallback Fold action actually
-# command the shoulder backward even if the server was launched from Home.
-FOLD_SHOULDER_LIFT_DEG = -104.7
+# Read-only capture made with every Torque_Enable register at zero on
+# 2026-08-05.  Fold is a fixed session-independent storage target; starting the
+# server from Home must not silently redefine it.  The jaw remains preserved.
+OPERATOR_FOLD_POSE_DEG: Mapping[str, float] = {
+    "shoulder_pan": -0.7032967032967034,
+    "shoulder_lift": -104.79120879120879,
+    "elbow_flex": 95.25274725274726,
+    "wrist_flex": 74.85714285714286,
+    "wrist_roll": -0.9230769230769231,
+}
+FOLD_SHOULDER_LIFT_DEG = OPERATOR_FOLD_POSE_DEG["shoulder_lift"]
+
+PRESET_MAX_SPEED_DEG_S = 30.0
+PRESET_MAX_ACCELERATION_DEG_S2 = 120.0
+
+# Fixed wrist-camera view changes move only wrist_roll. They should feel like
+# view selection, not a slow whole-arm preset, while retaining a bounded
+# minimum-jerk profile and all normal joint/camera-boundary preflight checks.
+WRIST_VIEW_MAX_SPEED_DEG_S = 90.0
+WRIST_VIEW_MAX_ACCELERATION_DEG_S2 = 300.0
 
 # The STS3215 bus occasionally needs its configured retries. These bounds are
 # still short enough to reject genuinely stale writes, but no longer mistake a
@@ -73,12 +86,13 @@ DISPATCH_IO_DEADLINE_S = 0.6
 DISPATCH_RESULT_TIMEOUT_S = 0.8
 
 
-def _session_fold_target(startup_arm_pose: Mapping[str, float]) -> dict[str, float]:
-    target = {
-        joint: float(startup_arm_pose[joint]) for joint in ARM_JOINT_NAMES
+def _session_fold_target(
+    _startup_arm_pose: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    return {
+        joint: float(OPERATOR_FOLD_POSE_DEG[joint])
+        for joint in ARM_JOINT_NAMES
     }
-    target["shoulder_lift"] = FOLD_SHOULDER_LIFT_DEG
-    return target
 
 
 def _session_preset(
@@ -93,9 +107,8 @@ def _session_preset(
     """Build an in-memory preset when no reviewed artifact was supplied.
 
     The home pose is the same centered IK-ready pose used by the existing
-    physical waypoint demos. The fold pose keeps the torque-off startup
-    observation for every joint except its operator-verified folded-back
-    shoulder target.
+    physical waypoint demos. The fold pose is the fixed operator-captured
+    torque-off storage pose, never the arbitrary pose at server startup.
     """
 
     entry_region = {
@@ -117,8 +130,8 @@ def _session_preset(
         allowed_entry_region_deg=entry_region,
         motion_limits=MotionLimits(
             control_rate_hz=control_rate_hz,
-            max_joint_speed_deg_s=15.0,
-            max_joint_acceleration_deg_s2=30.0,
+            max_joint_speed_deg_s=PRESET_MAX_SPEED_DEG_S,
+            max_joint_acceleration_deg_s2=PRESET_MAX_ACCELERATION_DEG_S2,
         ),
         verification_notes=notes,
     )
@@ -148,6 +161,93 @@ class CameraDeviceConfig:
                 raise ValueError(f"camera {name} must be positive")
         if self.fourcc is not None and len(self.fourcc) != 4:
             raise ValueError("camera fourcc must contain four characters")
+
+
+def default_camera_fourcc() -> str | None:
+    """Return the pixel-format request that is safe for the host backend.
+
+    AVFoundation can report MJPG assignment failure while silently changing a
+    UVC camera's negotiated capture mode.  The mounted SO-101 wrist camera then
+    opens but returns ``status=False`` for every frame.  Let AVFoundation pick
+    its supported native format; retain MJPG on backends where it is a normal
+    bandwidth-saving request.
+    """
+
+    return None if sys.platform == "darwin" else "MJPG"
+
+
+def _recovering_opencv_camera_type():
+    """Use LeRobot's camera API but reopen AVFoundation after sustained failure."""
+
+    import cv2
+    from lerobot.cameras.opencv import OpenCVCamera
+    from lerobot.utils.errors import DeviceNotConnectedError
+
+    class RecoveringOpenCVCamera(OpenCVCamera):
+        manages_own_recovery = True
+
+        def connect(self, warmup: bool = True) -> None:
+            # A missing video frame must not prevent the follower bus from
+            # connecting. The background loop continues recovery while the
+            # dashboard exposes the role-local camera error.
+            super().connect(warmup=False)
+
+        def _read_loop(self) -> None:
+            stop_event = self.stop_event
+            if stop_event is None:
+                raise RuntimeError(
+                    f"{self}: stop_event is not initialized before starting read loop"
+                )
+            failures = 0
+            while not stop_event.is_set():
+                try:
+                    raw_frame = self._read_from_hardware()
+                    processed = self._postprocess_image(raw_frame)
+                    captured_at = time.perf_counter()
+                    with self.frame_lock:
+                        self.latest_frame = processed
+                        self.latest_timestamp = captured_at
+                    self.new_frame_event.set()
+                    failures = 0
+                except DeviceNotConnectedError:
+                    break
+                except Exception as exc:
+                    failures += 1
+                    if failures in {1, 5, 10}:
+                        LOGGER.warning(
+                            "%s wrist capture failure %d/10: %s",
+                            self,
+                            failures,
+                            exc,
+                        )
+                    if failures < 10:
+                        stop_event.wait(0.02)
+                        continue
+                    capture = self.videocapture
+                    if capture is not None:
+                        capture.release()
+                    self.videocapture = None
+                    stop_event.wait(0.25)
+                    if stop_event.is_set():
+                        break
+                    try:
+                        replacement = cv2.VideoCapture(
+                            self.index_or_path, self.backend
+                        )
+                        if not replacement.isOpened():
+                            replacement.release()
+                            raise RuntimeError("AVFoundation reopen did not open")
+                        self.videocapture = replacement
+                        self._configure_capture_settings()
+                        LOGGER.warning(
+                            "Reopened %s after capture failure; torque unchanged",
+                            self,
+                        )
+                    except Exception as reopen_exc:
+                        LOGGER.warning("Could not reopen %s: %s", self, reopen_exc)
+                    failures = 0
+
+    return RecoveringOpenCVCamera
 
 
 def _install_minimum_single_motor_retries(bus, minimum_retries: int) -> None:
@@ -221,7 +321,7 @@ def make_official_follower_factory(
                 width=width,
                 height=height,
                 fps=int(camera_fps),
-                fourcc="MJPG",
+                fourcc=default_camera_fourcc(),
             )
 
     cameras = {}
@@ -265,13 +365,19 @@ def make_official_follower_factory(
             cameras=cameras,
         )
         robot = follower_type(config)
+        if "wrist" in cameras:
+            robot.cameras["wrist"] = _recovering_opencv_camera_type()(
+                cameras["wrist"]
+            )
         _install_minimum_single_motor_retries(robot.bus, motor_io_retries)
         return robot
 
     return factory
 
 
-def make_official_camera_factory(device: CameraDeviceConfig):
+def make_official_camera_factory(
+    device: CameraDeviceConfig, *, recovering: bool = False
+):
     """Build one official LeRobot OpenCV camera lazily for a role-local swap."""
 
     from lerobot.cameras import Cv2Backends
@@ -285,7 +391,8 @@ def make_official_camera_factory(device: CameraDeviceConfig):
         fourcc=device.fourcc,
         backend=(Cv2Backends.AVFOUNDATION if sys.platform == "darwin" else Cv2Backends.ANY),
     )
-    return lambda: OpenCVCamera(config)
+    camera_type = _recovering_opencv_camera_type() if recovering else OpenCVCamera
+    return lambda: camera_type(config)
 
 
 class PhysicalRuntime:
@@ -386,19 +493,13 @@ class PhysicalRuntime:
         initial = self.executor.submit_observation(priority=0).result(timeout=5.0)
         missing_camera_roles = set(required_camera_roles).difference(initial.cameras)
         if missing_camera_roles:
-            self.executor.close()
-            self._executor_finalizer.detach()
             missing = ", ".join(sorted(missing_camera_roles))
-            raise RuntimeError(
-                "official follower observation is missing required camera "
-                f"role(s): {missing}"
+            report_progress(
+                "Follower connected with unavailable camera role(s): "
+                f"{missing}. Arm control remains available while camera recovery continues."
             )
         self._latest_observation = initial
-        # Fixed for this runtime: repeated view shortcuts return to the same
-        # three absolute angles instead of accumulating relative rotations.
-        self._wrist_roll_reference_deg = float(
-            initial.joint_positions["wrist_roll"]
-        )
+        self._display_cameras = dict(initial.cameras)
         self.router = BrowserInputRouter(
             InputRouterConfig(require_deadman=False, heartbeat_timeout_s=1.0)
         )
@@ -424,12 +525,12 @@ class PhysicalRuntime:
 
         self.controller = InteractiveController(
             self.resolver,
-            JointChordLimiter(ARM_JOINT_NAMES, max_speed=10.0, max_acceleration=20.0),
+            JointChordLimiter(ARM_JOINT_NAMES, max_speed=30.0, max_acceleration=120.0),
             JawTargetIntegrator(
-                open_endpoint_units=0.0,
-                close_endpoint_units=100.0,
-                max_speed_units_s=20.0,
-                max_acceleration_units_s2=40.0,
+                open_endpoint_units=100.0,
+                close_endpoint_units=0.0,
+                max_speed_units_s=120.0,
+                max_acceleration_units_s2=240.0,
                 initial_position=initial.joint_positions["gripper"],
             ),
             safety_validator=validate_segment,
@@ -488,16 +589,18 @@ class PhysicalRuntime:
         if "fold" not in self.presets:
             self.presets["fold"] = _session_preset(
                 "fold",
-                _session_fold_target(startup_arm_pose),
+                _session_fold_target(),
                 DRIVABLE_HOME_POSE_DEG,
                 robot_id=description.robot_id,
                 control_rate_hz=self.control_rate_hz,
                 notes=(
-                    "Torque-off startup pose captured for this server session, "
-                    f"with shoulder_lift explicitly folded back to "
-                    f"{FOLD_SHOULDER_LIFT_DEG:.1f} degrees."
+                    "Fixed operator-selected storage pose captured read-only "
+                    "with every servo torque register zero on 2026-08-05."
                 ),
             )
+        # Camera-view shortcuts are centered on the stable Home definition,
+        # never on the arbitrary physical pose observed when the server starts.
+        self._wrist_roll_reference_deg = home_wrist_roll_reference_deg(self.presets)
         urdf_digest = sha256_file(urdf_path)
         calibration_digest = (
             None if motor_calibration_path is None else sha256_file(motor_calibration_path)
@@ -533,6 +636,7 @@ class PhysicalRuntime:
             ):
                 raise ValueError("camera motion envelope/extrinsic hash mismatch")
         self._active_transition: ActiveTransition | None = None
+        self._pending_lock_event: DiscreteEvent | None = None
         self._last_transition_input_log_ns = 0
         self._last_control_diagnostic_ns = 0
         self._last_control_diagnostic_signature: tuple[object, ...] | None = None
@@ -628,6 +732,7 @@ class PhysicalRuntime:
                 with self._input_lock:
                     self.router.reset_client()
                 self._active_transition = None
+                self._pending_lock_event = None
                 if self._latest_observation is not None:
                     self.controller.initialize(self._latest_observation.joint_positions)
                 self._last_decision = {
@@ -672,6 +777,7 @@ class PhysicalRuntime:
             self._armed = False
             self._lease_epoch = None
             self._active_transition = None
+            self._pending_lock_event = None
             with self._input_lock:
                 self.router.clear()
             self._last_decision = {
@@ -708,8 +814,6 @@ class PhysicalRuntime:
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
             }
             expected = {
-                DiscreteEvent.ALIGN_STRAIGHT_DOWN: "MOVE POINT DOWN",
-                DiscreteEvent.ALIGN_CAMERA_PLANE: "MOVE CAMERA LEVEL",
                 DiscreteEvent.REQUEST_HOME: "MOVE HOME",
                 DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST: "MOVE PARTIAL HOME",
                 DiscreteEvent.REQUEST_FOLD: "MOVE FOLD",
@@ -833,19 +937,49 @@ class PhysicalRuntime:
             display_name=str(source.get("name", source_key)),
             width=None if resolution.get("width") is None else int(resolution["width"]),
             height=None if resolution.get("height") is None else int(resolution["height"]),
-            fps=30,
-            fourcc="MJPG",
+            fps=(25 if role == "wrist" and resolution_key == "1920x1080" else 30),
+            fourcc=default_camera_fourcc(),
         )
-        if self._armed:
-            self.disarm(f"{role} camera reconfiguration requested")
+        # Camera selection is not a torque command. Hold the current pose and
+        # purge queued motion writes, but never collapse the arm by disabling
+        # torque merely because a video source is being changed.
+        with self._state_lock:
+            if self._armed:
+                self.executor.invalidate_motion_epoch_and_purge()
+                self._lease_epoch = self.executor.acquire_motion("live_teleop")
+            self._active_transition = None
+            self._pending_lock_event = None
+            if self._latest_observation is not None:
+                self.controller.initialize(self._latest_observation.joint_positions)
+        with self._input_lock:
+            self.router.clear()
+        torque_state = "enabled" if self._armed else "disabled"
         self._last_decision = {
             "accepted": True,
             "reason_code": "CAMERA_RECONFIGURING",
-            "message": f"Opening the selected {role} camera; the {peer_role} camera remains connected.",
+            "message": (
+                f"Opening the selected {role} camera; motion is held, torque remains "
+                f"{torque_state}, and the {peer_role} camera remains connected."
+            ),
         }
-        self.executor.submit_camera_reconfiguration(
-            role, make_official_camera_factory(device), priority=0
-        ).result(timeout=8.0)
+        try:
+            self.executor.submit_camera_reconfiguration(
+                role,
+                make_official_camera_factory(device, recovering=role == "wrist"),
+                priority=0,
+            ).result(timeout=8.0)
+        except Exception as exc:
+            with self._state_lock:
+                self._last_decision = {
+                    "accepted": False,
+                    "reason_code": "CAMERA_RECONFIGURE_FAILED",
+                    "message": (
+                        f"{role.title()} camera change failed and the previous camera "
+                        f"was retained when possible. Torque remained {torque_state}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                }
+            raise
         with self._state_lock:
             self.camera_selection[role] = source_key
             self.camera_resolution_selection[role] = resolution_key
@@ -863,6 +997,7 @@ class PhysicalRuntime:
             error = observation.camera_errors.get(role, "camera returned no frame")
             with self._state_lock:
                 self._latest_observation = observation
+                self._display_cameras.pop(role, None)
                 self._last_decision = {
                     "accepted": False,
                     "reason_code": "CAMERA_UNAVAILABLE",
@@ -871,6 +1006,7 @@ class PhysicalRuntime:
             return
         with self._state_lock:
             self._latest_observation = observation
+            self._display_cameras.update(observation.cameras)
             self._last_decision = {
                 "accepted": True,
                 "reason_code": "CAMERA_RECONFIGURED",
@@ -976,6 +1112,10 @@ class PhysicalRuntime:
                 ),
             ).result(timeout=OBSERVATION_RESULT_TIMEOUT_S)
             self._latest_observation = observation
+            # Preserve the most recent valid role frame across an isolated
+            # timeout. The snapshot still reports the current camera error;
+            # the panel no longer flashes to disconnected on one missed frame.
+            self._display_cameras.update(observation.cameras)
             self._poll_telemetry(observation.read_complete_monotonic_ns)
             self._update_health(observation)
             if self._armed and DiscreteEvent.SOFTWARE_ABORT in intent.discrete_events:
@@ -983,6 +1123,7 @@ class PhysicalRuntime:
                 return
             if self._armed and not intent.input_fresh:
                 self._active_transition = None
+                self._pending_lock_event = None
                 self.controller.initialize(observation.joint_positions)
                 self._last_decision = {
                     "accepted": False,
@@ -1083,15 +1224,32 @@ class PhysicalRuntime:
                     arrived = self.executor.submit_observation(priority=0).result(timeout=2.0)
                     self._latest_observation = arrived
                     self.controller.initialize(arrived.joint_positions)
+                    lock_event = self._pending_lock_event
+                    self._pending_lock_event = None
+                    lock_decision = (
+                        None
+                        if lock_event is None
+                        else self.controller.apply_mode_event(
+                            lock_event, arrived.joint_positions
+                        )
+                    )
                     self._last_decision = {
-                        "accepted": True,
-                        "reason_code": "OK",
-                        "message": f"{name} transition completed; lock was not enabled automatically",
+                        "accepted": (
+                            True if lock_decision is None else lock_decision.accepted
+                        ),
+                        "reason_code": (
+                            "OK"
+                            if lock_decision is None
+                            else lock_decision.reason_code.value
+                        ),
+                        "message": (
+                            f"{name} transition completed"
+                            if lock_decision is None
+                            else f"{name} transition completed; {lock_decision.message}"
+                        ),
                     }
                 return
             handled = {
-                DiscreteEvent.ALIGN_STRAIGHT_DOWN,
-                DiscreteEvent.ALIGN_CAMERA_PLANE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -1129,7 +1287,10 @@ class PhysicalRuntime:
             limiter_braking = "limiter is braking" in decision.message or decision.message.startswith(
                 "direction reversal is braking"
             )
-            if intent.has_continuous_motion and (diagnostic_reason or limiter_braking):
+            retained_translation = "retained" in decision.message
+            if intent.has_continuous_motion and (
+                diagnostic_reason or limiter_braking or retained_translation
+            ):
                 now_log_ns = time.monotonic_ns()
                 signature = (
                     decision.reason_code.value,
@@ -1143,13 +1304,20 @@ class PhysicalRuntime:
                     log = LOGGER.warning if diagnostic_reason else LOGGER.info
                     log(
                         "interactive_motion_diagnostic accepted=%s reason=%s "
-                        "held_keys=%s velocity_W_m_s=%s message=%r "
+                        "held_keys=%s velocity_W_m_s=%s elevation_rate_deg_s=%.3f "
+                        "roll_rate_deg_s=%.3f pending_translation_mm=%s message=%r "
                         "accepted_xyz_m=%s desired_xyz_m=%s measured_joints=%s "
                         "limiter_velocity_deg_s=%s",
                         decision.accepted,
                         decision.reason_code.value,
                         list(intent.held_codes),
                         tuple(round(value, 6) for value in intent.translation_velocity_W_m_s),
+                        math.degrees(intent.elevation_rate_rad_s),
+                        math.degrees(intent.tool_roll_rate_rad_s),
+                        tuple(
+                            round(value * 1000.0, 4)
+                            for value in self.controller.pending_translation_W_m
+                        ),
                         decision.message,
                         tuple(
                             round(value, 6)
@@ -1351,8 +1519,6 @@ class PhysicalRuntime:
             for event in intent.discrete_events
             if event
             in {
-                DiscreteEvent.ALIGN_STRAIGHT_DOWN,
-                DiscreteEvent.ALIGN_CAMERA_PLANE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -1372,6 +1538,9 @@ class PhysicalRuntime:
             }
             return
         event = requested[0]
+        target = self.controller.accepted_target
+        if target is None:
+            return
         authorized = self._authorized_transition
         self._authorized_transition = None
         if (
@@ -1384,9 +1553,6 @@ class PhysicalRuntime:
                 "reason_code": "DEADMAN_RELEASED",
                 "message": "physical transition authorization expired or no longer matches the requested transition",
             }
-            return
-        target = self.controller.accepted_target
-        if target is None:
             return
         locked_reason = {
             "straight_down_locked": ReasonCode.DOWN_LOCK_ACTIVE,
@@ -1404,20 +1570,9 @@ class PhysicalRuntime:
             max_joint_speed_deg_s=10.0,
             max_joint_acceleration_deg_s2=20.0,
         )
+        self._pending_lock_event = None
         try:
-            if event is DiscreteEvent.ALIGN_STRAIGHT_DOWN:
-                plan = plan_straight_down_transition(
-                    self.resolver, measured, target, limits, segment_validator=self._validate_physical_segment
-                )
-                name = "point-down"
-            elif event is DiscreteEvent.ALIGN_CAMERA_PLANE:
-                if self.camera_motion_envelope is None or not self.camera_motion_envelope.approved:
-                    raise ValueError("an approved camera/cable motion envelope is required")
-                plan = plan_camera_level_transition(
-                    self.resolver, measured, target, limits, segment_validator=self._validate_camera_segment
-                )
-                name = "camera-level"
-            elif event in {
+            if event in {
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
@@ -1435,11 +1590,16 @@ class PhysicalRuntime:
                     DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90: 90.0,
                 }[event]
                 absolute_roll = self._wrist_roll_reference_deg + offset
+                wrist_view_limits = MotionLimits(
+                    control_rate_hz=self.control_rate_hz,
+                    max_joint_speed_deg_s=WRIST_VIEW_MAX_SPEED_DEG_S,
+                    max_joint_acceleration_deg_s2=WRIST_VIEW_MAX_ACCELERATION_DEG_S2,
+                )
                 plan = plan_wrist_roll_transition(
                     self.planner,
                     measured,
                     absolute_roll,
-                    limits,
+                    wrist_view_limits,
                     segment_validator=self._validate_physical_segment,
                 )
                 name = f"wrist-roll {absolute_roll:+.1f} deg"
@@ -1464,6 +1624,13 @@ class PhysicalRuntime:
                     segment_validator=self._validate_physical_segment,
                     preserve_joint_names=("wrist_roll",) if preserve_wrist else (),
                     preserve_gripper=preserve_wrist,
+                    limits_override=MotionLimits(
+                        control_rate_hz=self.control_rate_hz,
+                        max_joint_speed_deg_s=PRESET_MAX_SPEED_DEG_S,
+                        max_joint_acceleration_deg_s2=(
+                            PRESET_MAX_ACCELERATION_DEG_S2
+                        ),
+                    ),
                 )
                 name = "partial-home" if preserve_wrist else preset_name
             self._active_transition = ActiveTransition(plan, name)
@@ -1486,6 +1653,7 @@ class PhysicalRuntime:
                 "message": f"started preflighted {name} transition",
             }
         except Exception as exc:
+            self._pending_lock_event = None
             reason_code = transition_rejection_reason(exc)
             self._last_decision = {
                 "accepted": False,
@@ -1500,16 +1668,6 @@ class PhysicalRuntime:
             assessment = self.camera_boundary.assess_joint_segment(self.planner, start, end)
             if assessment.hazardous:
                 raise ValueError("wrist-camera contact boundary rejected transition")
-
-    def _validate_camera_segment(
-        self, start: Mapping[str, float], end: Mapping[str, float]
-    ) -> None:
-        self._validate_physical_segment(start, end)
-        assert self.camera_motion_envelope is not None
-        for pose in (start, end):
-            complete = {**pose, "gripper": self.controller.accepted_target.jaw_position}
-            if not self.camera_motion_envelope.contains(complete):
-                raise ValueError("camera/cable motion envelope rejected transition")
 
     async def run(self, publish: Callable[[dict[str, object]], Awaitable[None]]) -> None:
         period_s = 1.0 / self.control_rate_hz
@@ -1579,6 +1737,11 @@ class PhysicalRuntime:
                 "orientation_mode": None if target is None else target.orientation_mode.value,
                 "elevation_deg": None if target is None else math.degrees(target.elevation_rad),
                 "tool_roll_deg": None if target is None else math.degrees(target.tool_roll_rad),
+                "wrist_roll_limits_deg": list(
+                    getattr(self.planner, "joint_limits_deg", {}).get(
+                        "wrist_roll", (-180.0, 180.0)
+                    )
+                ),
                 "jaw_position": None if target is None else target.jaw_position,
                 "wrist_roll_reference_deg": self._wrist_roll_reference_deg,
                 "wrist_roll_camera_targets_deg": {
@@ -1591,7 +1754,7 @@ class PhysicalRuntime:
                 "camera_boundary_loaded": self.camera_boundary is not None,
                 "camera_extrinsic_loaded": self.camera_extrinsic is not None,
                 "physical_hardware_enabled": True,
-                "camera_roles": list(observation.cameras),
+                "camera_roles": list(self._display_cameras),
                 "camera_errors": dict(observation.camera_errors),
                 "camera_catalog": [dict(item) for item in self.camera_catalog],
                 "camera_selection": dict(self.camera_selection),
@@ -1631,7 +1794,7 @@ class PhysicalRuntime:
         import cv2
 
         with self._state_lock:
-            cameras = self._latest_observation.cameras
+            cameras = self._display_cameras
             if not cameras:
                 raise RuntimeError("the official follower observation has no camera frames")
             if role is None:

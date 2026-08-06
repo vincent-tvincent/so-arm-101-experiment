@@ -57,39 +57,43 @@ after a restart. There is no URL token or session-cookie bootstrap. One click
 connects the selected camera pair; camera opening has no secondary
 confirmation. Physical arming and named-preset buttons are explicit clicks.
 Wrist-view transitions are direct one-shot keys in the armed visible control
-session; orientation transitions and autonomous trajectory execution retain
-their separate typed confirmations.
-Click **Arm simulation**, keep the browser visible, and use WASD for world XY,
-Q/E for world Z, I/K for tool elevation,
-J/L for wrist roll, and U/O for gradual jaw close/open. Keys 1/2/3 select the
-jog profile; holding Left Shift temporarily uses the maximum/coarse profile
-(`40 mm/s`, `25 deg/s`, `40 jaw units/s`) and releasing it restores the selected
-1/2/3 profile. M toggles position-only IK. Focus loss, a hidden tab, heartbeat
+session. Only autonomous physical trajectory
+replay retains typed confirmation.
+Click the torque toggle, keep the browser visible, and use Vim-style H/J/K/L
+for world XY, D/F for world +Z/−Z, U/I for tool elevation,
+S/G for wrist roll, and `[`/`]` for gradual jaw close/open. Keys 1/2/3/4/5 select
+the jog profile; level 3 is the default. Holding Left Shift temporarily uses
+level 5 (`80 mm/s`, `45 deg/s`, `80 jaw units/s`) and releasing it restores the
+selected 1/2/3/4/5 profile. Tab toggles position-only IK. Focus loss, a hidden tab, heartbeat
 loss, or closing the control client clears held keys and cancels an active
-transition without disabling torque. Escape and the explicit Disarm button
-still disarm the simulation.
+transition without disabling torque. Enter or the explicit torque toggle is
+the deliberate enable/disable action.
+
+Fine XYZ requests that do not yet produce a usable LeRobot IK step retain a
+bounded Cartesian residual (maximum 2 mm) and retry it on the next XYZ key
+tick. A successful dispatch, controller reinitialization, or orientation-mode
+change clears the residual. Rate-limited elevation reversal allows a finite
+deceleration interval, then continues in the requested direction without
+stalling on a floating-point progress remainder. The gripper convention is
+`100=open`, `0=closed`; `[` closes and `]` opens.
 
 This command cannot connect to the follower and contains no hardware port or
-robot configuration. Space/Backspace mark/remove critical points, G generates
+robot configuration. X/Backspace mark/remove critical points, B generates
 the finite candidate bundle, Up/Down select candidates, and V replays the
-selected candidate in MuJoCo. P creates a smooth same-XYZ point-down
-transition; R locks/unlocks the arrived world orientation. C/T remain
-fail-closed until a camera extrinsic is supplied. At startup the measured
-`wrist_roll` is latched as a session reference: `[` moves to reference −90°,
-`\` restores the reference, and `]` moves to reference +90°. These are absolute,
-one-shot, non-locking targets; repeated presses never accumulate. `H` moves
-base/shoulder/elbow/wrist-flex home while preserving wrist roll and jaw,
-`Shift+H` requests full Home, and `Ctrl+F` remains the separate Fold shortcut.
-Release either orientation lock before using any transition shortcut.
+selected candidate in MuJoCo. Straight-down and camera-plane controls are no
+longer operator features. The Home preset's `wrist_roll` is the fixed
+camera-view reference: `R` moves to reference −90°, `E` moves to reference
++90°, and `T` restores the Home reference. These are absolute, one-shot,
+non-locking targets; repeated presses never accumulate. S/G move wrist roll
+continuously in the positive/negative directions; Space requests Partial Home,
+N requests full Home, and M remains the separate Fold shortcut.
 
 Only one browser tab owns the control lease. Additional tabs are visibly marked
-`Observer only` and expose a **Take control** button. Taking control first
-disarms the current session (and requests physical torque-off when applicable),
-then transfers the lease and demotes the older tab to observer. This makes a
-reload or duplicate tab recoverable without allowing two simultaneous input
-owners.
+`Observer only` and expose a **Take control** button. Taking control stops queued
+motion and transfers the lease while preserving the current torque state; it
+does not let a browser reload collapse the arm under gravity.
 
-Verified August 5, 2026: 132 tests pass. The completed loopback UI,
+Verified August 5, 2026: 138 tests pass. The completed loopback UI,
 uncached JPEG routes, origin-checked WebSocket input, single-control/observer split, workflow
 state, camera-fault isolation, role-local replacement, and six named actuator
 telemetry cards passed offline and browser smoke tests. Browser layout was
@@ -102,6 +106,12 @@ keyboard grid. Values there include `mm`, degrees, or gripper actuator `units`
 where applicable. Group motor observations use LeRobot's public
 `sync_read(..., num_retry=...)` option with the configured minimum retry count,
 and rejected control requests remain visible without dropping the WebSocket.
+
+August 6 UI regression fix: removing an orientation-lock card must also remove
+its JavaScript render call. A stale `setToggleCard("toggle-down", ...)` call
+previously threw before camera setup rendering, which hid both source selectors
+despite a valid `physical_setup` snapshot. The stale call is removed and the
+loopback UI test now rejects its return.
 
 The physical entry point is deliberately separate. Re-detect the serial port
 and camera identities first. The official follower's connection sequence may
@@ -137,11 +147,14 @@ camera card's **Connect both cameras** button opens the selected pair through
 LeRobot and connects the follower; there is no second confirmation dialog. The
 live panels are then the authoritative way to identify the sources. After
 connection, each card has an **Apply global only** or **Apply wrist only**
-button. A role-local Apply requests torque-off if necessary and replaces only
-that LeRobot camera through the existing serialized hardware worker. It does
-not reconnect the follower or disconnect/reopen the peer camera. Global and
+button. A role-local Apply holds the commanded pose and purges queued motion
+without changing torque, then transactionally replaces only that LeRobot camera
+through the existing serialized hardware worker. A failed replacement retains
+the previous camera when possible. It does not reconnect the follower or the peer camera. Global and
 wrist must remain different sources. Each equal-width panel names its exact
 source and resolution and preserves the complete frame without crop.
+After the physical runtime is connected, stale or repeated `connect_hardware`
+messages are rejected; they cannot close both cameras or rebuild the follower.
 
 Normal physical startup no longer creates a MuJoCo session. Simulation replay
 is optional and can be enabled explicitly with
@@ -180,42 +193,54 @@ an explicit servo status fault remains a hard fault.
 The keyboard heartbeat uses visible-tab state and actual key activity instead
 of the browser document-focus flag. The in-app browser was observed reporting
 itself unfocused while still accepting Home/Fold clicks, which caused the
-backend to show `INPUT_INACTIVE` and erase every WASDQE/IJKL/UO key state.
+backend to show `INPUT_INACTIVE` and erase every held motion-key state.
 The keyboard panel now takes focus when the control lease arrives or when it is
 clicked, key handlers run in capture phase, and each key edge sends an immediate
 active heartbeat. Continuous motion does not require Left Shift; hiding the tab
 still clears all held keys.
 
 Left Shift is a momentary speed boost, not an authorization key. While held,
-the effective jog profile is `coarse`; releasing it restores the persistent
-profile selected by 1/2/3. Changing 1/2/3 while boosted updates the profile that
+the effective jog profile is `maximum`; releasing it restores the persistent
+profile selected by 1/2/3/4/5. Changing the selected level while boosted updates the profile that
 will be restored after Shift release.
 
-After connection, click **Enable torque** once. This never moves the arm. Click
+After connection, click the **Torque disabled** toggle once. This never moves the arm. Click
 **Move to home** to enter the centered IK-ready pose before Cartesian jogging,
 or **Partial home (keep wrist/jaw)** to home only base rotation, shoulder lift,
 elbow, and wrist pitch while retaining the measured wrist-roll and jaw values,
-or **Move to fold** to return the four non-shoulder arm joints to their
-torque-off startup values while explicitly folding `shoulder_lift` back to the
-operator-verified `-104.7°` storage target. Reviewed `--home-preset` and
+or **Move to fold** to enter the fixed operator-captured storage pose
+`[-0.7033, -104.7912, 95.2527, 74.8571, -0.9231]°` for
+pan/lift/elbow/wrist-flex/wrist-roll while preserving the live jaw opening.
+The capture verified every servo torque register was zero before and after and
+made no motor writes. Reviewed `--home-preset` and
 `--fold-preset` artifacts
 override these session defaults. Both motions are preflighted against the
-wrist-camera boundary. The UI streams the selected sources simultaneously as
+wrist-camera boundary and use the maximum live joint profile (`30°/s`,
+`120°/s²`). The UI streams the selected sources simultaneously as
 semantic `global` and `wrist` observations and never substitutes one role for
-the other. Physical P/C transitions retain their typed confirmation.
-Home/Fold use their explicit button click as confirmation. Physical C/T are
-disabled without `--camera-extrinsic` and an approved
-`--camera-motion-envelope`.
+the other. Physical wrist-view transitions use direct one-click authorization
+without a typed passphrase. Home/Fold use their explicit button click as
+confirmation. Straight-down and camera-plane alignment/locking have been
+removed from the interactive operator controls.
 
-The physical and simulation runtimes latch the measured startup wrist-roll
-once per server session. The `[` / `\` / `]` view shortcuts always target that
-fixed reference minus 90°, the reference itself, or the reference plus 90°;
-they never add an offset to the current angle. Their minimum-jerk joint-space
+The physical and simulation runtimes read the wrist-roll reference from the
+loaded Home preset, never from the arbitrary measured startup pose. The
+`R` / `E` / `T` view shortcuts always target Home minus 90°, Home plus 90°,
+or Home itself;
+they never add an offset to the current angle. Their faster 90°/s, 300°/s²
+minimum-jerk joint-space
 plans hold the other four arm joints and jaw constant, enforce the URDF
 wrist-roll limit, and preflight the wrist-camera segment boundary. Physical
 view shortcuts require an armed, visible control session and one key press,
 without Shift or a typed passphrase. No view shortcut enables an
 orientation lock.
+
+During pure Cartesian translation and U/I elevation jogging, the controller keeps the measured
+`wrist_roll` servo angle fixed as an explicit projected IK constraint. The
+remaining joints are still solved by LeRobot's official numerical solver; the
+local wrapper only restores the locked joint before each convergence check.
+Straight-down and camera-plane alignment/locking have been removed from the
+operator UI, keyboard router, and session transition coordinators.
 
 The fixed-rate input router preserves a quick movement tap for exactly one
 control tick. This prevents a tap whose browser key-down and key-up both arrive

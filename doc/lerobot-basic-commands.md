@@ -200,11 +200,11 @@ launch the simulation interface through `mjpython`:
 Open the printed `http://127.0.0.1:8765/` loopback URL. This command has no follower
 port, cannot enable physical torque, and uses the official LeRobot-backed
 planner only against the URDF plus a persistent MuJoCo session. It implements
-the direct WASDQE/IJKL/UO mapping, visible-tab heartbeat motion stop,
+the direct Cartesian/orientation/jaw key mapping, visible-tab heartbeat motion stop,
 position-only mode, transactional rejection, motion epochs, the saved
 wrist-camera boundary, preflighted multi-sample orientation transitions,
 critical points, finite candidate generation, C2 quintic pass-through paths,
-and simulation replay. The current offline suite passes 117 tests. A loopback
+and simulation replay. The current offline suite passes 138 tests. A loopback
 smoke verified the uncached HTTP/JPEG routes, loopback-origin WebSocket,
 workflow snapshot, and six semantic health cards.
 
@@ -213,16 +213,17 @@ physical servers bind only to `127.0.0.1`; the WebSocket accepts only the exact
 `127.0.0.1` or `localhost` origin for the configured port. HTML, JavaScript,
 CSS, and frames use `Cache-Control: no-store`, so reloading the plain URL obtains
 the current client after a server restart. Camera connection and reassignment
-are direct button actions without a second confirmation dialog. Torque
-enable/disable and Home/Fold are separate buttons. Physical dataset replay
+are direct button actions without a second confirmation dialog. Torque uses one
+explicit toggle; Home/Fold remain separate buttons. Physical dataset replay
 retains its typed confirmation.
 
 The first open tab receives the single control lease. A second or reloaded tab
 is marked `Observer only` and cannot arm, connect, or send keys until the user
-presses **Take control**. Lease transfer disarms the previous owner and requests
-physical torque-off before promoting the new tab; the old tab remains connected
-as an observer. This prevents an abandoned background tab from making the
-visible page appear unresponsive.
+presses **Take control**. Lease transfer stops queued motion while preserving
+the current torque state; camera reassignment does the same. Physical replay
+alone retains its typed confirmation.
+The old tab remains connected as an observer. This prevents an abandoned
+background tab from making the visible page appear unresponsive.
 
 The separately confirmed physical entry point reuses official LeRobot follower
 connection, calibration, `get_observation()`, cameras, `send_action()`, feature
@@ -323,9 +324,12 @@ Open the printed plain loopback URL. Each live-view card owns its source,
 resolution, and Apply control. Before the first connection, choose both cards'
 settings and press either **Connect both cameras** button; only those two
 sources open. After connection, each button becomes **Apply global only** or
-**Apply wrist only**. A role-local Apply requests torque-off if needed and
-replaces only that LeRobot camera through the serialized hardware-I/O worker;
-it does not reconnect the follower or disconnect/reopen the other camera.
+**Apply wrist only**. A role-local Apply holds the current pose, purges queued
+motion without changing torque, and transactionally replaces only that LeRobot
+camera through the serialized hardware-I/O worker. The other camera and follower
+remain connected, and a failed replacement retains the prior camera when possible.
+Once connected, a stale/repeated whole-hardware Connect request is rejected so
+it cannot close both cameras or rebuild the follower runtime.
 
 Both setup selectors default to the verified common `640x480` at 30 FPS so a
 reversed initial role guess can still show two identification frames. The UI
@@ -391,17 +395,60 @@ August 5 embedded-browser keyboard fix: live inspection showed the follower
 armed and all six actuator cards healthy, but the controller decision remained
 `INPUT_INACTIVE`. The embedded browser's document-focus query was false even
 while the visible dashboard accepted Home/Fold clicks, so its 100 ms heartbeat
-continuously cleared WASDQE/IJKL/UO. The browser now treats the visible control
+continuously cleared all held motion keys. The browser now treats the visible control
 tab plus real key events as active input, focuses the keyboard panel on lease
 or click, and sends an immediate heartbeat on every captured key edge. Left
 Shift is not required for continuous movement; a hidden tab still clears keys and
 stops setpoint advancement without turning torque off.
 
 Left Shift now provides only a momentary maximum-speed override. Holding it
-selects the effective coarse limits (`40 mm/s` Cartesian, `25 deg/s`
-orientation, and `40 jaw units/s`) without changing the persistent 1/2/3
-selection; releasing Shift restores that selection immediately. The dashboard
-speed card shows `coarse (Shift max)` while the override is active.
+selects level 5 (`160 mm/s` Cartesian, `100 deg/s` orientation, and `120 jaw
+units/s`) without changing the persistent 1/2/3/4/5 selection; releasing Shift
+restores that selection immediately. Level 3 is the startup default. The
+dashboard speed card shows `maximum (Shift level 5)` while the override is active.
+
+August 5 responsive-jog update: the five requested profiles are now `15`, `40`,
+`80`, `120`, and `160 mm/s`; the live coordinated joint limiter is `30 deg/s`
+and `120 deg/s^2`. Home and Fold now deliberately use that level-5 joint limit,
+including when a supplied preset artifact contains a slower default. Fixed
+wrist-view transitions, replay, and generated trajectories retain their
+separately preflighted limits. The
+interactive elevation/roll solver first reuses the currently latched free-angle
+branch and searches the other bounded branches only if it fails. Failed
+orientation ticks now use the same bounded step backoff as Cartesian ticks.
+This prevents twelve full IK branches from blocking every ordinary jog and
+prevents a large elevation tick from being rejected when a smaller safe tick is
+solvable. The jaw binding is `[` close and `]` open; the calibrated endpoints
+remain closed=`0`, open=`100`.
+
+On August 6 the straight-down and camera-plane alignment/lock controls were
+removed from the dashboard, keyboard router, and session transition
+coordinators. Their lower-level schemas remain only for backward-compatible
+loading and offline experimentation.
+
+August 5 fixed-fold and planar wrist constraint: after the operator placed the
+arm at the desired Fold pose, the low-level read-only tool captured
+`shoulder_pan=-0.7033`, `shoulder_lift=-104.7912`,
+`elbow_flex=95.2527`, `wrist_flex=74.8571`, and
+`wrist_roll=-0.9231` degrees. Every `Torque_Enable` register was `0` before and
+after; the capture made zero goal, configuration, or torque writes. This is now
+the fixed built-in Fold target instead of a server-startup-dependent pose, and
+Fold preserves the live jaw opening. Pure Cartesian translation in normal and
+position-only modes now projects the measured `wrist_roll`
+joint as an exact IK constraint on every official LeRobot solver update. An
+offline 2 mm X/Y check held `wrist_roll` exactly while remaining within the
+existing 0.5 mm Cartesian tolerance. Elevation jogging uses the same projected
+constraint, so Q/E no longer changes the numeric wrist-roll joint; H/L remains
+the continuous wrist-roll control.
+
+The keyboard panel now requests the single local control lease when clicked.
+If a key is pressed while another tab owns the lease, the page requests control
+and explicitly asks for the key again instead of silently dropping it.
+
+Orientation-mode changes now re-anchor both the semantic pose and the virtual
+joint-rate state at the latest measured joints. This fixes Position-only's
+first Cartesian command being rejected indefinitely as `joint limiter is
+braking` after motion in the previous mode.
 
 August 5 live physical verification: a server process that was already running
 continued using its imported Python input-router code even though a newly loaded
@@ -446,16 +493,17 @@ trajectories and the wrist-camera contact boundary. Enable torque first, then
 click **Move to home** before Cartesian jogging when the startup pose is outside
 the IK-drivable region. Torque enable by itself never moves the arm.
 
-The current shortcut contract also captures measured `wrist_roll` once when
-each physical or simulation runtime starts. `[` targets that reference minus
-90 degrees, `\` restores the reference, and `]` targets reference plus 90
-degrees. These are absolute minimum-jerk wrist-only transitions: all other arm
+The current shortcut contract takes its fixed `wrist_roll` reference from the
+loaded Home preset, not from the arbitrary pose measured at server startup.
+`R` targets Home minus 90 degrees, `E` targets Home plus 90 degrees, and `T` restores Home
+degrees. These are absolute minimum-jerk wrist-only transitions using a 90°/s
+speed and 300°/s² acceleration bound: all other arm
 joints and the jaw are held at their transition-start values, existing
 orientation locks must be released, the wrist-camera segment gate still runs,
-and an out-of-URDF target is rejected rather than wrapped or accumulated. `H`
-is Partial Home (base/shoulder/elbow/wrist-flex only); `Shift+H` is full Home;
-`Ctrl+F` remains separate Fold. The Controller panel provides separate Full
-Home, Partial Home, Fold, torque-enable, and torque-disable buttons.
+and an out-of-URDF target is rejected rather than wrapped or accumulated.
+Space is Partial Home (base/shoulder/elbow/wrist-flex only); `N` is full Home;
+`M` remains separate Fold. Enter and the Controller-panel toggle explicitly
+enable or disable torque.
 
 Verified August 5, 2026 on the connected follower: Home moved the measured
 elbow from about `95 deg` to `68 deg` for the `65 deg` target, released the
@@ -464,6 +512,31 @@ about `95 deg` before torque-off. A short movement-key tap is retained as one
 control tick, so it is not lost when browser key-down/key-up messages both land
 between fixed-rate robot ticks. Releasing the movement key stops continuous
 motion.
+
+August 5 elevation and fine-Cartesian fix: the controller previously allowed
+only three IK/rate-limit re-solves and treated a numerically converged
+`99.9999972%` joint chord as a new braking cycle. At the observed camera-mounted
+pose this made negative elevation remain on `joint limiter is braking` even
+after the remembered velocity reached zero. The controller now permits four
+bounded re-solves and accepts only a part-per-billion progress remainder as
+numerical convergence; joint-position validation, the 10 deg/s speed bound,
+the 20 deg/s² acceleration bound, and the wrist-camera segment check remain in
+force. A real-URDF regression reverses elevation at that pose and verifies that
+motion resumes after the finite deceleration interval.
+
+Pure XYZ requests that LeRobot IK cannot yet resolve are now accumulated as a
+Cartesian residual, capped at 2 mm. The residual is retried only while an XYZ
+key is active and is cleared after a successful dispatch, controller
+reinitialization, or orientation-mode change. This lets repeated fine Y input
+cross the numerical resolution threshold without an unbounded delayed jump;
+orientation, joint-limit, camera-boundary, mixed jaw/orientation, and dispatch
+failures are not accumulated.
+
+The current direction contract is `J/K = -Z/+Z` and `[/] = open/close`.
+For this follower's normalized LeRobot gripper feature, `100` is the open
+endpoint and `0` is the closed endpoint. The physical and simulation jaw
+integrators use those endpoint semantics, so the dashboard label, keyboard
+intent, and actuator command all agree.
 
 August 5 Edge-specific fix: the actual Edge tab was observed with `Control
 lease`, `Input fresh`, torque on, and healthy servos, but a Partial Home target

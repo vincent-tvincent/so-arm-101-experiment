@@ -82,10 +82,67 @@ showed the Brio, Arducam (`SN0001`), and wrist `USB Camera`
 
 This was a capture-index/profile failure, not evidence that the wrist USB
 device was unplugged. Stop the physical server before independent camera
-discovery, identify the current wrist view again, and begin with
-`Native / camera default`; choose a fixed resolution only after that exact
-source has produced frames at the requested dimensions. Do not infer the role
-from any earlier source number.
+discovery and identify the current wrist view again. Do not infer the role from
+any earlier source number.
+
+### August 5 live profile and recovery observation
+
+In the current LeRobot 0.6 physical-runtime factory, `Native / camera default`
+cannot be used for the initial robot connection because the official camera
+configuration requires explicit `width` and `height`.  Start with an explicit
+common profile such as 640x480, then change that camera independently if the
+live feed proves a different mode is required.
+
+For this session, OpenCV source `1` showed the global view and source `2` showed
+the mounted wrist view at 640x480. These remain temporary handles, not stable
+identities. Source `2` repeatedly returned `status=False` until its LeRobot
+read thread stopped. While arm motion is enabled, the interactive runtime now
+reports that feed as a camera issue and defers automatic disconnect/reconnect;
+otherwise the synchronous recovery can monopolize serialized follower I/O and
+cause unrelated motor observation or dispatch timeouts. Use **Apply wrist
+only** to retry that feed when operationally appropriate. Camera retry and
+role reassignment do not change the arm's torque state. A role-local retry in
+this run still failed with `Timed out waiting for frame from camera
+OpenCVCamera(2) after 1000 ms`; the follower stayed connected and torque stayed
+enabled, confirming that the remaining source-2 fault is capture-side rather
+than an arm-control or IK failure.
+
+#### August 5 wrist freeze root cause and verified profile
+
+The earlier capture-side diagnosis was narrowed further. With source 2 fully
+released by the dashboard, both FFmpeg/AVFoundation and a direct OpenCV test
+captured fresh frames from the mounted `USB Camera` (`1e45:0209`). The direct
+OpenCV path reported its working native mode as 1920x1080 at 25 FPS and returned
+30 valid frames out of 30. The device was therefore neither unplugged nor
+firmware-stalled.
+
+The failure was caused by the interactive camera factory forcing `fourcc=MJPG`
+on macOS. AVFoundation rejected that pixel format, silently negotiated a
+different 640x480 capture mode, and source 2 then opened but returned
+`status=False` until LeRobot stopped its read thread. The runtime now leaves
+FOURCC unset on macOS so AVFoundation chooses a supported native pixel format.
+The physical server was restarted with global source 1 at 640x480 and wrist
+source 2 at 1920x1080. Both feeds remained live for more than 30 seconds and
+through a complete physical Fold transition, with no camera read, freshness,
+or reconnect warning. Torque remained enabled after the transition and all six
+actuators reported no protection fault.
+The physical dashboard previously defaulted the wrist role to 1920x1080. A
+later simultaneous-camera run showed that mode repeatedly returning
+`status=False`, while 640x480 recovered and remained live with the new
+self-reopening read thread. The fresh-server wrist default is therefore
+640x480; each camera's selector remains independently editable.
+
+The verified 1920x1080 wrist mode reports 25 FPS. Its role-specific capture
+request is now capped at 25 FPS during initial connection and role-local
+reconfiguration; requesting 30 FPS could open successfully and then degrade
+into repeated AVFoundation `status=False` reads.
+
+On August 5, a fresh physical connection again observed source 1 returning
+`640x360` while the role requested `640x480`; LeRobot stopped that camera read
+thread because the frame shape did not match. The fresh-server global default
+is therefore `640x360`. This changes only the startup selection: both camera
+resolution selectors remain independent and can be reassigned without changing
+torque or reconnecting the other role.
 
 During the same correction, `uvc-util` identified the global Arducam as
 `0x0c40:0x0454`. Its `auto-exposure-mode` was changed from manual value `1` to

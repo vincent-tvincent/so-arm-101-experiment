@@ -112,7 +112,12 @@ class SemanticIKResolver:
             ):
                 raise ValueError("camera_rotation_GK must be a proper rotation")
 
-    def _ik_options(self, *, orientation: bool) -> IKOptions:
+    def _ik_options(
+        self,
+        *,
+        orientation: bool,
+        locked_joint_positions_deg: Mapping[str, float] | None = None,
+    ) -> IKOptions:
         return IKOptions(
             max_iterations=self.config.max_iterations,
             position_tolerance_m=self.config.position_tolerance_m,
@@ -122,6 +127,7 @@ class SemanticIKResolver:
             ),
             joint_limit_margin_deg=self.config.joint_limit_margin_deg,
             max_joint_travel_deg=self.config.max_joint_travel_deg,
+            locked_joint_positions_deg=locked_joint_positions_deg,
         )
 
     def latch_from_measured(
@@ -172,6 +178,7 @@ class SemanticIKResolver:
         target: InteractiveTarget,
         seed: Sequence[float] | Mapping[str, float],
         gripper_rotation_WG: np.ndarray | None,
+        locked_joint_positions_deg: Mapping[str, float] | None = None,
     ):
         rotation_rotvec = (
             None
@@ -190,7 +197,10 @@ class SemanticIKResolver:
             ),
             seed_joint_positions_deg=seed,
             seed_gripper_position=target.jaw_position,
-            options=self._ik_options(orientation=gripper_rotation_WG is not None),
+            options=self._ik_options(
+                orientation=gripper_rotation_WG is not None,
+                locked_joint_positions_deg=locked_joint_positions_deg,
+            ),
         )
 
     def _score(
@@ -257,6 +267,7 @@ class SemanticIKResolver:
         seed: Sequence[float] | Mapping[str, float],
         *,
         camera_plane: bool,
+        locked_joint_positions_deg: Mapping[str, float] | None = None,
     ) -> ResolvedPose:
         preferred = (
             target.preferred_camera_in_plane_yaw_rad
@@ -299,7 +310,12 @@ class SemanticIKResolver:
                     )
                     desired_gripper = tool_to_gripper_rotation(desired_tool)
                 try:
-                    waypoint = self._solve_rotation(target, seed, desired_gripper)
+                    waypoint = self._solve_rotation(
+                        target,
+                        seed,
+                        desired_gripper,
+                        locked_joint_positions_deg,
+                    )
                     achieved = self.planner.forward(
                         [
                             *(waypoint.joint_positions_deg[name] for name in ARM_JOINTS),
@@ -335,6 +351,14 @@ class SemanticIKResolver:
                         chosen_free_angle_rad=angle,
                         semantic_error_rad=semantic_error,
                     )
+                    # Interactive jogging normally keeps the previously
+                    # accepted free angle.  If that preferred branch remains
+                    # valid, use it immediately instead of evaluating eleven
+                    # unrelated branches on every 20 Hz tick.  The bounded
+                    # search below remains the fallback near singularities or
+                    # joint limits.
+                    if level == 0 and len(tried) == 1:
+                        return resolved
                     score = self._score(
                         waypoint.joint_positions_deg, seed, semantic_error
                     )
@@ -367,10 +391,16 @@ class SemanticIKResolver:
         target: InteractiveTarget,
         *,
         seed_joint_positions_deg: Sequence[float] | Mapping[str, float],
+        locked_joint_positions_deg: Mapping[str, float] | None = None,
     ) -> ResolvedPose:
         mode = target.orientation_mode
         if mode is OrientationMode.POSITION_ONLY:
-            waypoint = self._solve_rotation(target, seed_joint_positions_deg, None)
+            waypoint = self._solve_rotation(
+                target,
+                seed_joint_positions_deg,
+                None,
+                locked_joint_positions_deg,
+            )
             return self._resolved(
                 target,
                 waypoint,
@@ -379,17 +409,26 @@ class SemanticIKResolver:
             )
         if mode is OrientationMode.ELEVATION_ROLL:
             return self._search_free_angle(
-                target, seed_joint_positions_deg, camera_plane=False
+                target,
+                seed_joint_positions_deg,
+                camera_plane=False,
+                locked_joint_positions_deg=locked_joint_positions_deg,
             )
         if mode is OrientationMode.CAMERA_PLANE_LOCKED:
             return self._search_free_angle(
-                target, seed_joint_positions_deg, camera_plane=True
+                target,
+                seed_joint_positions_deg,
+                camera_plane=True,
+                locked_joint_positions_deg=locked_joint_positions_deg,
             )
         desired_gripper = quaternion_xyzw_to_rotation(
             target.orientation_quaternion_xyzw
         )
         waypoint = self._solve_rotation(
-            target, seed_joint_positions_deg, desired_gripper
+            target,
+            seed_joint_positions_deg,
+            desired_gripper,
+            locked_joint_positions_deg,
         )
         achieved = self.planner.forward(
             [

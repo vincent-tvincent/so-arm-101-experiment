@@ -121,6 +121,33 @@ class SO101MotionPlannerTest(unittest.TestCase):
             )
         )
 
+    def test_position_ik_can_project_a_locked_wrist_roll(self) -> None:
+        seed = START_JOINTS.copy()
+        seed[4] = 12.3
+        start = self.planner.forward(
+            np.concatenate([seed, [START_GRIPPER]])
+        )
+        target = CartesianTarget(
+            position_m=tuple(start[:3, 3] + np.array([0.0, 0.002, 0.0])),
+            name="locked_wrist_y_jog",
+        )
+
+        solved = self.planner.solve_target(
+            target,
+            seed_joint_positions_deg=seed,
+            seed_gripper_position=START_GRIPPER,
+            options=IKOptions(
+                max_iterations=40,
+                max_joint_travel_deg=20.0,
+                locked_joint_positions_deg={"wrist_roll": 12.3},
+            ),
+        )
+
+        self.assertAlmostEqual(
+            solved.joint_positions_deg["wrist_roll"], 12.3, places=12
+        )
+        self.assertLessEqual(solved.position_error_m, 0.0005)
+
     def test_cartesian_plan_rejects_out_of_model_start_by_default(self) -> None:
         folded = np.array([0.09, -105.23, 95.96, 73.98, 0.22])
         folded_pose = self.planner.forward(

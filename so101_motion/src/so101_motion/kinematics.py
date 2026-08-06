@@ -7,8 +7,9 @@ conversion of solved Cartesian waypoints into a backend-neutral trajectory.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace as dataclass_replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping, Sequence
 from xml.etree import ElementTree
 
@@ -53,6 +54,7 @@ class IKOptions:
     joint_limit_margin_deg: float = 5.0
     max_joint_travel_deg: float | None = None
     require_start_within_model_limits: bool = True
+    locked_joint_positions_deg: Mapping[str, float] | None = None
 
     def __post_init__(self) -> None:
         if self.max_iterations < 1:
@@ -70,6 +72,24 @@ class IKOptions:
             raise ValueError("joint_limit_margin_deg cannot be negative")
         if self.max_joint_travel_deg is not None and self.max_joint_travel_deg <= 0:
             raise ValueError("max_joint_travel_deg must be positive")
+        if self.locked_joint_positions_deg is not None:
+            unexpected = set(self.locked_joint_positions_deg) - set(ARM_JOINTS)
+            if unexpected:
+                raise ValueError(
+                    "locked_joint_positions_deg contains unknown joints: "
+                    f"{sorted(unexpected)}"
+                )
+            locked = {
+                name: float(value)
+                for name, value in self.locked_joint_positions_deg.items()
+            }
+            if any(not np.isfinite(value) for value in locked.values()):
+                raise ValueError("locked joint positions must be finite")
+            object.__setattr__(
+                self,
+                "locked_joint_positions_deg",
+                MappingProxyType(locked),
+            )
 
 
 def _rotation_error_rad(target: np.ndarray, actual: np.ndarray) -> float:
@@ -380,6 +400,12 @@ class SO101MotionPlanner:
         seed_with_gripper = np.concatenate(
             [seed, np.array([resolved_gripper])]
         )
+        locked_indices = {
+            self.joint_names.index(name): float(value)
+            for name, value in (options.locked_joint_positions_deg or {}).items()
+        }
+        for index, value in locked_indices.items():
+            seed_with_gripper[index] = value
         current_pose = self.forward(seed_with_gripper)
         desired_pose = current_pose.copy()
         desired_pose[:3, 3] = np.asarray(target.position_m, dtype=float)
@@ -401,6 +427,12 @@ class SO101MotionPlanner:
                 position_weight=1.0,
                 orientation_weight=options.orientation_weight,
             )
+            # LeRobot owns every numerical IK update.  Project explicitly
+            # locked joints back to their requested values before evaluating
+            # convergence, allowing the remaining joints to settle around the
+            # constraint on subsequent official solver iterations.
+            for index, value in locked_indices.items():
+                solution[index] = value
             achieved = self.forward(solution)
             position_error_m = float(
                 np.linalg.norm(achieved[:3, 3] - desired_pose[:3, 3])
@@ -577,7 +609,19 @@ class SO101MotionPlanner:
             "urdf_path": str(self.urdf_path),
             "target_frame_name": self.target_frame_name,
             "joint_names": list(self.joint_names),
-            "ik_options": asdict(options),
+            "ik_options": {
+                **asdict(
+                    dataclass_replace(
+                        options,
+                        locked_joint_positions_deg=None,
+                    )
+                ),
+                "locked_joint_positions_deg": (
+                    None
+                    if options.locked_joint_positions_deg is None
+                    else dict(options.locked_joint_positions_deg)
+                ),
+            },
             "start_outside_model_limits": start_limit_violations,
             "wrist_camera_collision_modelled": False,
             "path_semantics": (
