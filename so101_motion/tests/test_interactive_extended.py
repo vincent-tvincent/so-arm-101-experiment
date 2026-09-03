@@ -26,6 +26,7 @@ from so101_motion.interactive.generation import (
     generate_c2_pass_through_plan,
 )
 from so101_motion.interactive.hardware_io import HardwareIOExecutor
+from so101_motion.interactive.leader_control import ControlSource
 from so101_motion.interactive.models import (
     CommandDecision,
     ControlIntent,
@@ -40,6 +41,7 @@ from so101_motion.interactive.physical_bootstrap import PhysicalRuntimeBootstrap
 from so101_motion.interactive.physical_runtime import (
     FOLD_SHOULDER_LIFT_DEG,
     PhysicalRuntime,
+    _best_effort_opencv_camera_type,
     _session_fold_target,
 )
 from so101_motion.interactive.physical_server import (
@@ -269,6 +271,43 @@ class HardwareExecutorTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             executor.connect(connection_confirmed=False)
         executor.close()
+
+    def test_motor_only_observation_reuses_camera_cache_without_reading_camera(self):
+        calls = []
+
+        class Camera:
+            use_rgb = True
+            is_connected = True
+            thread = object()
+
+            def __init__(self):
+                self.read_count = 0
+
+            def read_latest(self):
+                self.read_count += 1
+                return np.full((4, 4, 3), self.read_count, dtype=np.uint8)
+
+            def disconnect(self):
+                self.is_connected = False
+
+        class Robot(_FakeRobot):
+            def __init__(self):
+                super().__init__(calls)
+                self.cameras = {"wrist": Camera()}
+
+        robot = Robot()
+        executor = HardwareIOExecutor(lambda: robot)
+        executor.connect(connection_confirmed=True)
+        first = executor.submit_observation(include_cameras=True).result(timeout=1)
+        second = executor.submit_observation(include_cameras=False).result(timeout=1)
+        executor.close()
+
+        self.assertEqual(robot.cameras["wrist"].read_count, 1)
+        self.assertIs(second.cameras["wrist"], first.cameras["wrist"])
+        self.assertEqual(
+            [event for _, event in calls].count("read:Present_Position"),
+            2,
+        )
 
     def test_camera_failure_does_not_hide_joint_state_and_role_swap_is_local(self):
         calls = []
@@ -507,6 +546,184 @@ class HardwareExecutorTests(unittest.TestCase):
 
 
 class PhysicalSnapshotTests(unittest.TestCase):
+    def test_arm_pickup_does_not_wait_for_gripper_pickup(self):
+        measured = joint_pose()
+        leader = {**measured, "gripper": measured["gripper"] + 40.0}
+        dispatched = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._leader_reader = SimpleNamespace(read_pose=lambda: leader)
+        runtime._leader_error = None
+        runtime._leader_pickup_required = True
+        runtime._gripper_pickup_required = True
+        runtime._gripper_clutch_frozen = False
+        runtime._leader_pickup_tolerance_deg = 15.0
+        runtime._leader_gripper_pickup_tolerance_units = 20.0
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: None,
+            propose=lambda current, target, dt_s: SimpleNamespace(
+                feasible=True,
+                message="ok",
+                joint_positions=dict(target),
+            ),
+            commit=lambda proposal: None,
+        )
+        runtime.planner = SimpleNamespace(
+            joint_limits_deg={name: (-180.0, 180.0) for name in ARM_JOINT_NAMES}
+        )
+        runtime.camera_boundary = None
+        runtime._dispatch = lambda action: dispatched.append(dict(action)) or dict(action)
+        runtime.controller = SimpleNamespace(
+            initialize=lambda pose: None,
+            accepted_target=target(),
+        )
+        runtime._record_tick = lambda intent, decision, observation: None
+        runtime._controller_event_sequence = 0
+        runtime._last_decision = None
+
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured),
+            0.05,
+            SimpleNamespace(),
+        )
+
+        self.assertFalse(runtime._leader_pickup_required)
+        self.assertTrue(runtime._gripper_pickup_required)
+        self.assertEqual(set(dispatched[-1]), {f"{name}.pos" for name in ARM_JOINT_NAMES})
+        self.assertNotIn("gripper.pos", dispatched[-1])
+
+    def test_control_source_and_gripper_clutch_switch_without_motion(self):
+        calls = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._active_transition = object()
+        runtime._pending_lock_event = object()
+        runtime._control_source = ControlSource.KEYBOARD
+        runtime._leader_reader = SimpleNamespace(connected=True)
+        runtime._leader_error = None
+        runtime._leader_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._gripper_pickup_required = False
+        runtime.controller = SimpleNamespace(
+            initialize=lambda measured: calls.append(("initialize", dict(measured))),
+            accepted_target=target(),
+        )
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: calls.append(("reset",))
+        )
+        runtime._last_decision = None
+        measured = joint_pose()
+
+        runtime._toggle_control_source(measured)
+        self.assertEqual(runtime._control_source, ControlSource.LEADER)
+        self.assertTrue(runtime._leader_pickup_required)
+        self.assertEqual(calls, [("initialize", measured), ("reset",)])
+
+        runtime._toggle_gripper_clutch(measured)
+        self.assertTrue(runtime._gripper_clutch_frozen)
+        self.assertFalse(runtime._gripper_pickup_required)
+
+        runtime._toggle_gripper_clutch(measured)
+        self.assertFalse(runtime._gripper_clutch_frozen)
+        self.assertTrue(runtime._gripper_pickup_required)
+
+        runtime._toggle_control_source(measured)
+        self.assertEqual(runtime._control_source, ControlSource.KEYBOARD)
+        self.assertFalse(runtime._leader_pickup_required)
+
+    def test_toggle_buttons_queue_the_same_p_and_o_events(self):
+        queued = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._control_client_id = "browser"
+        runtime._armed = True
+        runtime._input_lock = threading.Lock()
+        runtime.router = SimpleNamespace(
+            input_is_fresh=lambda: True,
+            queue_event=lambda event: queued.append(event),
+        )
+
+        runtime.handle_control_message("browser", {"type": "toggle_control_source"})
+        runtime.handle_control_message("browser", {"type": "toggle_gripper_clutch"})
+
+        self.assertEqual(
+            queued,
+            [
+                DiscreteEvent.TOGGLE_CONTROL_SOURCE,
+                DiscreteEvent.TOGGLE_GRIPPER_CLUTCH,
+            ],
+        )
+
+    def test_move_to_leader_button_latches_one_sample(self):
+        queued = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._control_client_id = "browser"
+        runtime._armed = True
+        runtime._control_source = ControlSource.LEADER
+        runtime._leader_pose = joint_pose(3.0)
+        runtime._input_lock = threading.Lock()
+        runtime.router = SimpleNamespace(
+            input_is_fresh=lambda: True,
+            queue_event=lambda event: queued.append(event),
+        )
+
+        runtime.handle_control_message(
+            "browser",
+            {
+                "type": "request_transition",
+                "event": "request_leader_pose",
+                "confirmed": True,
+            },
+        )
+        runtime._leader_pose["shoulder_pan"] = 99.0
+
+        self.assertEqual(queued, [DiscreteEvent.REQUEST_LEADER_POSE])
+        self.assertNotEqual(
+            runtime._pending_leader_pose_transition["shoulder_pan"],
+            runtime._leader_pose["shoulder_pan"],
+        )
+
+    def test_stall_hold_retargets_measured_pose_without_torque_off(self):
+        calls = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(owner) or 12,
+        )
+        runtime.controller = SimpleNamespace(
+            initialize=lambda measured: calls.append(("initialize", dict(measured)))
+        )
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: calls.append("reset")
+        )
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or {}
+        runtime._protective_hold_joints = ()
+        runtime._control_source = ControlSource.LEADER
+        runtime._leader_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._gripper_pickup_required = False
+        runtime._last_decision = None
+        measured = joint_pose()
+        observation = SimpleNamespace(joint_positions=measured)
+
+        runtime._enter_protective_hold(
+            observation,
+            [{"display_name": "Elbow", "state": "STALLED"}],
+        )
+
+        self.assertEqual(runtime._lease_epoch, 12)
+        self.assertTrue(runtime._leader_pickup_required)
+        dispatched = next(
+            item[1]
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "dispatch"
+        )
+        self.assertEqual(
+            dispatched,
+            {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotIn("torque_off", calls)
+        self.assertEqual(
+            runtime._last_decision["reason_code"], ReasonCode.PROTECTIVE_HOLD.value
+        )
+
     def test_transient_io_timeout_pauses_motion_without_disabling_torque(self):
         calls = []
         runtime = object.__new__(PhysicalRuntime)
@@ -784,10 +1001,97 @@ class CameraBootstrapTests(unittest.TestCase):
     def test_physical_server_does_not_load_mujoco_by_default(self):
         args = _parser().parse_args(["--serial-port=/dev/null"])
         self.assertIsNone(args.scene)
+        self.assertEqual(args.leader_pickup_tolerance_deg, 15.0)
+        self.assertEqual(args.leader_gripper_pickup_tolerance_units, 20.0)
+        self.assertEqual(args.robot_control_fps, 60.0)
+        self.assertEqual(args.camera_fps, 30.0)
+
+    def test_robot_and_camera_fps_are_best_effort_targets(self):
+        args = _parser().parse_args(
+            [
+                "--serial-port=/dev/null",
+                "--robot-control-fps=1000",
+                "--camera-fps=240",
+            ]
+        )
+        self.assertEqual(args.robot_control_fps, 1000.0)
+        self.assertEqual(args.camera_fps, 240.0)
+        compatibility = _parser().parse_args(
+            ["--serial-port=/dev/null", "--control-rate=75"]
+        )
+        self.assertEqual(compatibility.robot_control_fps, 75.0)
+
+    def test_keyboard_control_tick_runs_while_browser_snapshot_is_blocked(self):
+        class Router:
+            def __init__(self):
+                self.samples = 0
+
+            def build_intent(self, *, now_ns):
+                self.samples += 1
+                return SimpleNamespace(source_monotonic_ns=now_ns)
+
+        runtime = object.__new__(PhysicalRuntime)
+        runtime.control_rate_hz = 500.0
+        runtime.camera_target_fps = 30.0
+        runtime._camera_publish_actual_fps = 0.0
+        runtime._robot_control_actual_fps = 0.0
+        runtime._control_thread = None
+        runtime._running = True
+        runtime._last_tick_ns = time.monotonic_ns()
+        runtime._input_lock = threading.Lock()
+        runtime.router = Router()
+        runtime._leader_reader = None
+        runtime.leader_poll_rate_hz = 260.0
+        snapshot_started = threading.Event()
+        snapshot_finished = threading.Event()
+        tick_during_snapshot = threading.Event()
+
+        def snapshot():
+            snapshot_started.set()
+            time.sleep(0.08)
+            snapshot_finished.set()
+            return {"type": "session_snapshot"}
+
+        def tick_sync(_intent, _dt_s):
+            self.assertTrue(snapshot_started.wait(timeout=0.5))
+            if not snapshot_finished.is_set():
+                tick_during_snapshot.set()
+            runtime._running = False
+
+        runtime.snapshot = snapshot
+        runtime._tick_sync = tick_sync
+        runtime._pause_after_io_timeout = lambda _exc: None
+        runtime.disarm = lambda _reason: None
+
+        async def exercise():
+            async def publish(_snapshot):
+                return None
+
+            await runtime.run(publish)
+
+        asyncio.run(exercise())
+        runtime._control_thread.join(timeout=1.0)
+        self.assertTrue(tick_during_snapshot.is_set())
+        self.assertGreaterEqual(runtime.router.samples, 1)
+
+    def test_camera_accepts_a_lower_negotiated_fps(self):
+        class Capture:
+            def set(self, _property, _value):
+                return True
+
+            def get(self, _property):
+                return 300.0
+
+        camera_type = _best_effort_opencv_camera_type()
+        camera = object.__new__(camera_type)
+        camera.videocapture = Capture()
+        camera.fps = 1000.0
+        camera._validate_fps()
+        self.assertEqual(camera.fps, 300.0)
 
     def test_verified_resolution_defaults_and_native_is_supported(self):
         args = _parser().parse_args(["--serial-port=/dev/null"])
-        self.assertEqual(args.global_resolution, "640x360")
+        self.assertEqual(args.global_resolution, "640x480")
         self.assertEqual(args.wrist_resolution, "640x480")
         catalog = _camera_catalog(self.DEVICES)
         native = _selected_device_config(

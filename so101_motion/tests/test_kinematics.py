@@ -29,6 +29,26 @@ class SO101MotionPlannerTest(unittest.TestCase):
         np.testing.assert_allclose(pose[3], [0.0, 0.0, 0.0, 1.0])
         self.assertTrue(np.all(np.isfinite(pose)))
 
+    def test_multi_frame_fk_includes_normalized_gripper_joint(self) -> None:
+        closed = {name: float(value) for name, value in zip(
+            (*self.planner.joint_names, "gripper"),
+            (*START_JOINTS, 0.0),
+            strict=True,
+        )}
+        opened = {**closed, "gripper": 100.0}
+        frames = ("base_link", "gripper_frame_link", "moving_jaw_so101_v1_link")
+
+        closed_frames = self.planner.forward_frames_with_gripper(closed, frames)
+        opened_frames = self.planner.forward_frames_with_gripper(opened, frames)
+
+        self.assertEqual(set(closed_frames), set(frames))
+        self.assertTrue(all(transform.shape == (4, 4) for transform in closed_frames.values()))
+        np.testing.assert_allclose(closed_frames["base_link"], opened_frames["base_link"])
+        self.assertFalse(np.allclose(
+            closed_frames["moving_jaw_so101_v1_link"][:3, :3],
+            opened_frames["moving_jaw_so101_v1_link"][:3, :3],
+        ))
+
     def test_end_effector_pose_relative_to_rotating_base_joint_is_pan_invariant(
         self,
     ) -> None:
@@ -147,6 +167,32 @@ class SO101MotionPlannerTest(unittest.TestCase):
             solved.joint_positions_deg["wrist_roll"], 12.3, places=12
         )
         self.assertLessEqual(solved.position_error_m, 0.0005)
+
+    def test_generated_target_margin_escape_only_moves_inward(self) -> None:
+        seed = START_JOINTS.copy()
+        wrist_index = self.planner.joint_names.index("wrist_flex")
+        _, wrist_upper = self.planner.joint_limits_deg["wrist_flex"]
+        seed[wrist_index] = wrist_upper - 1.2
+        inward = seed.copy()
+        inward[wrist_index] -= 0.1
+        outward = seed.copy()
+        outward[wrist_index] += 0.1
+        options = IKOptions(
+            joint_limit_margin_deg=5.0,
+            allow_joint_margin_escape_from_seed=True,
+        )
+
+        self.planner._validate_generated_joints(
+            inward, seed, options, "inward_margin_escape"
+        )
+        with self.assertRaisesRegex(IKPlanningError, "wrist_flex"):
+            self.planner._validate_generated_joints(
+                outward, seed, options, "outward_margin_entry"
+            )
+        with self.assertRaisesRegex(IKPlanningError, "wrist_flex"):
+            self.planner._validate_generated_joints(
+                inward, seed, IKOptions(joint_limit_margin_deg=5.0), "strict"
+            )
 
     def test_cartesian_plan_rejects_out_of_model_start_by_default(self) -> None:
         folded = np.array([0.09, -105.23, 95.96, 73.98, 0.22])

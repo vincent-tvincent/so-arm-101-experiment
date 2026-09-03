@@ -44,23 +44,62 @@
         </article>
       </section>
 
+      <section id="robot-action-bar" class="panel action-bar" aria-label="Robot action controls">
+        <h2>Robot actions</h2>
+        <div class="action-buttons">
+          <button id="arm" type="button" class="torque-toggle" aria-pressed="false">Torque disabled · Enter</button>
+          <div id="control-speed" class="action-speed">
+            <span>Speed <b>—</b></span>
+            <input id="speed-slider" type="range" min="1" max="5" step="1" value="3" aria-label="Jog speed level" />
+            <div class="speed-scale" aria-hidden="true"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
+          </div>
+          <button id="control-source" type="button" class="secondary" aria-pressed="false">Keyboard control · P</button>
+          <button id="gripper-clutch" type="button" class="secondary" aria-pressed="false">Gripper follows · O</button>
+          <button id="toggle-position" type="button" class="secondary" aria-pressed="false">Position only <b>OFF</b> · Tab</button>
+          <button id="move-partial-home" type="button" class="secondary">Partial home · Space</button>
+          <button id="move-home" type="button">Full home · N</button>
+          <button id="move-fold" type="button" class="secondary">Fold · M</button>
+          <div class="jog-buttons" aria-label="Press and hold jog controls">
+            <span class="jog-pair"><b>X</b><button type="button" class="secondary jog-button" data-jog-code="KeyJ" data-jog-kind="position" aria-label="Move X negative">−</button><button type="button" class="secondary jog-button" data-jog-code="KeyK" data-jog-kind="position" aria-label="Move X positive">+</button></span>
+            <span class="jog-pair"><b>Y</b><button type="button" class="secondary jog-button" data-jog-code="KeyL" data-jog-kind="position" aria-label="Move Y negative">−</button><button type="button" class="secondary jog-button" data-jog-code="KeyH" data-jog-kind="position" aria-label="Move Y positive">+</button></span>
+            <span class="jog-pair"><b>Z</b><button type="button" class="secondary jog-button" data-jog-code="KeyF" data-jog-kind="position" aria-label="Move Z negative">−</button><button type="button" class="secondary jog-button" data-jog-code="KeyD" data-jog-kind="position" aria-label="Move Z positive">+</button></span>
+            <span class="jog-pair"><b>Elev</b><button type="button" class="secondary jog-button" data-jog-code="KeyI" data-jog-kind="orientation" aria-label="Decrease elevation">−</button><button type="button" class="secondary jog-button" data-jog-code="KeyU" data-jog-kind="orientation" aria-label="Increase elevation">+</button></span>
+            <span class="jog-pair"><b>Roll</b><button type="button" class="secondary jog-button" data-jog-code="KeyG" data-jog-kind="orientation" aria-label="Decrease wrist roll">−</button><button type="button" class="secondary jog-button" data-jog-code="KeyS" data-jog-kind="orientation" aria-label="Increase wrist roll">+</button></span>
+            <span class="jog-pair"><b>Jaw</b><button type="button" class="secondary jog-button" data-jog-code="BracketLeft" data-jog-kind="jaw" aria-label="Close gripper jaw">−</button><button type="button" class="secondary jog-button" data-jog-code="BracketRight" data-jog-kind="jaw" aria-label="Open gripper jaw">+</button></span>
+          </div>
+        </div>
+      </section>
+
       <section class="status-grid">
         <article class="panel state-panel">
-          <div class="panel-title controller-title">
-            <div><h2>Controller and actuators</h2><span id="armed">Disarmed</span></div>
-            <div class="controller-actions">
-              <button id="arm" type="button" class="torque-toggle" aria-pressed="false">Torque disabled · Enter</button>
-              <button id="move-home" type="button">Move to home</button>
-              <button id="move-partial-home" type="button" class="secondary">Partial home (keep wrist/jaw)</button>
-              <button id="move-fold" type="button" class="secondary">Move to fold</button>
+          <div class="panel-title">
+            <h2>Status</h2>
+            <div class="status-summary">
+              <span>Torque <b id="armed">Disarmed</b></span>
+              <span>Control <b id="status-control-source">Keyboard</b></span>
             </div>
           </div>
           <div id="health-strip" class="health-strip"></div>
           <p id="decision" class="decision">No command yet.</p>
         </article>
 
-        <article id="keyboard-control-panel" class="panel key-panel" tabindex="0" aria-label="Keyboard robot control">
-          <div class="panel-title"><h2>Focused keyboard control</h2><span>Active while this control tab is visible</span></div>
+        <article class="panel pose-panel" aria-label="Follower and leader pose alignment">
+          <div class="panel-title"><h2>Pose alignment</h2><span id="pose-mode">Waiting for arm state</span></div>
+          <div id="pose-stage" class="pose-stage" title="Drag to rotate · wheel to zoom · double-click to reset">
+            <svg id="pose-svg" viewBox="0 0 360 300" role="img" aria-label="Simplified three-dimensional follower and leader arm overlay"></svg>
+            <div class="pose-actions">
+              <button id="move-to-leader" type="button" class="secondary">Move follower to leader · Space</button>
+              <button id="pose-reset" type="button" class="secondary">Reset view</button>
+            </div>
+          </div>
+          <div class="pose-legend"><span class="follower-swatch">Follower</span><span class="leader-swatch">Leader</span></div>
+          <strong id="pose-guidance" class="pose-guidance">Connect hardware to begin.</strong>
+          <p id="pose-tolerance" class="pose-tolerance">—</p>
+          <p class="pose-help">Drag to rotate · wheel to zoom · double-click to reset</p>
+        </article>
+
+        <article id="keyboard-control-panel" class="panel key-panel" tabindex="0" aria-label="Robot control">
+          <div class="panel-title"><h2>Control</h2><span>Active while this control tab is visible</span></div>
           <div class="keys" id="keys">
             <kbd class="key-span-4" data-codes="KeyJ KeyK"><span>X position <b id="control-x">—</b></span><small>J / K · −X / +X</small></kbd>
             <kbd class="key-span-4" data-codes="KeyH KeyL"><span>Y position <b id="control-y">—</b></span><small>H / L · +Y / −Y</small></kbd>
@@ -68,11 +107,10 @@
             <kbd id="control-elevation-card" class="key-span-4" data-codes="KeyU KeyI"><span>Elevation <b id="control-elevation">—</b></span><small>U / I · up / down</small></kbd>
             <kbd id="control-roll-card" class="key-span-4" data-codes="KeyS KeyG KeyR KeyE KeyT"><span>Wrist roll <b id="control-roll">—</b></span><small><span id="roll-jog-hint">S / G · wrist roll + / −</span><br><span id="roll-view-hint">R / E / T · −90° / +90° / 0° views</span></small></kbd>
             <kbd class="key-span-4" data-codes="BracketLeft BracketRight"><span>Jaw opening <b id="control-jaw">—</b></span><small>[ / ] · close / open</small></kbd>
-            <kbd id="toggle-position" class="toggle-control key-span-4" data-codes="Tab"><span>Position only <b>OFF</b></span><small>Tab · toggle</small></kbd>
-            <kbd id="control-speed" class="key-span-4" data-codes="Digit1 Digit2 Digit3 Digit4 Digit5 ShiftLeft"><span>Jog speed profile <b>—</b></span><small>1 / 2 / 3 / 4 / 5 · hold Shift = level 5</small></kbd>
+            <kbd id="control-speed-card" class="key-span-4" data-codes="Digit1 Digit2 Digit3 Digit4 Digit5 ShiftLeft"><span>Speed level <b id="control-speed-status">—</b></span><small>1–5 · select level · hold Shift for temporary level 5</small></kbd>
             <kbd class="key-span-4" data-codes="Escape"><span>Stop motion <b>READY</b></span><small>Esc · abort</small></kbd>
           </div>
-          <p class="key-help"><strong>R / E / T</strong> wrist views · <strong>Space</strong> partial home · <strong>N</strong> full home · <strong>M</strong> fold · <strong>Enter</strong> torque</p>
+          <p class="key-help"><strong>P</strong> keyboard / leader · <strong>O</strong> gripper follow / freeze · <strong>R / E / T</strong> wrist views · <strong>Space</strong> partial home (keyboard) / move follower to leader (leader) · <strong>N</strong> full home · <strong>M</strong> fold · <strong>Enter</strong> torque</p>
           <p class="key-help muted"><strong>X</strong> critical point · <strong>B</strong> generate · <strong>↑/↓</strong> select · <strong>V</strong> replay simulation</p>
         </article>
       </section>

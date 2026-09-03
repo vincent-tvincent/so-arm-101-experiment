@@ -137,6 +137,8 @@ class HardwareIOExecutor:
         self._telemetry_sequence = 0
         self._camera_sequences: dict[str, int] = {}
         self._camera_recovery_after_ns: dict[str, int] = {}
+        self._cached_cameras: dict[str, CameraFrameEnvelope] = {}
+        self._cached_camera_errors: dict[str, str] = {}
         self.motion_lease = MotionLease()
 
     @property
@@ -190,10 +192,15 @@ class HardwareIOExecutor:
         future.result(timeout=timeout_s + 1.0)
 
     def submit_observation(
-        self, *, priority: int = 20, deadline_monotonic_ns: int | None = None
+        self,
+        *,
+        priority: int = 20,
+        deadline_monotonic_ns: int | None = None,
+        include_cameras: bool = True,
     ) -> concurrent.futures.Future[ObservationEnvelope]:
         return self._submit(
             IOCommandKind.OBSERVE,
+            {"include_cameras": bool(include_cameras)},
             priority=priority,
             deadline_monotonic_ns=deadline_monotonic_ns,
         )
@@ -367,14 +374,19 @@ class HardwareIOExecutor:
             # returned. Use the same public bus/camera APIs independently so a
             # video fault cannot stop Cartesian control.
             self._observation_sequence += 1
-            cameras: dict[str, CameraFrameEnvelope] = {}
-            camera_errors: dict[str, str] = {}
+            include_cameras = bool(
+                request.payload is None
+                or not isinstance(request.payload, Mapping)
+                or request.payload.get("include_cameras", True)
+            )
+            cameras: dict[str, CameraFrameEnvelope] = dict(self._cached_cameras)
+            camera_errors: dict[str, str] = dict(self._cached_camera_errors)
             if hasattr(robot, "cameras"):
                 positions = dict(robot.bus.sync_read("Present_Position"))
                 raw = {f"{motor}.pos": value for motor, value in positions.items()}
                 joints = {name: float(positions[name]) for name in ALL_JOINT_NAMES}
                 camera_items = []
-                for role, camera in robot.cameras.items():
+                for role, camera in robot.cameras.items() if include_cameras else ():
                     if not getattr(camera, "use_rgb", True):
                         continue
                     try:
@@ -443,6 +455,8 @@ class HardwareIOExecutor:
                     and not role.endswith("_depth")
                     and hasattr(image, "shape")
                 ]
+            for role, frame in cameras.items():
+                raw[role] = frame.image
             for role, image in camera_items:
                 completed = self._clock_ns()
                 cameras[role] = CameraFrameEnvelope(
@@ -458,6 +472,10 @@ class HardwareIOExecutor:
                     timestamp_source=TimestampSource.UNKNOWN,
                     freshness=FrameFreshness.UNKNOWN,
                 )
+                camera_errors.pop(str(role), None)
+            if include_cameras:
+                self._cached_cameras = dict(cameras)
+                self._cached_camera_errors = dict(camera_errors)
             completed = self._clock_ns()
             envelope = ObservationEnvelope(
                 sequence=self._observation_sequence,
@@ -537,6 +555,8 @@ class HardwareIOExecutor:
             robot.cameras[role] = new_camera
             self._camera_sequences[role] = 0
             self._camera_recovery_after_ns.pop(role, None)
+            self._cached_cameras.pop(role, None)
+            self._cached_camera_errors.pop(role, None)
             return None
         if request.kind is IOCommandKind.DISPATCH:
             payload = request.payload

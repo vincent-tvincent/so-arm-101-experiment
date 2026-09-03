@@ -40,10 +40,18 @@ from so101_motion.interactive.physical_runtime import (
     _install_minimum_single_motor_retries,
     make_official_follower_factory,
 )
+from so101_motion.interactive.leader_control import (
+    LeaderArmReader,
+    arm_pose_skeleton,
+    leader_alignment_errors,
+    leader_is_aligned,
+    normalized_leader_pose,
+)
 from so101_motion.interactive.transitions import (
     ActiveTransition,
     bounded_transition_return,
     home_wrist_roll_reference_deg,
+    plan_joint_pose_transition,
     plan_preset_transition,
     plan_wrist_roll_transition,
     transition_rejection_reason,
@@ -176,6 +184,23 @@ class InputRouterTests(unittest.TestCase):
             restored.translation_velocity_W_m_s,
             fine.translation_velocity_W_m_s,
         )
+
+    def test_p_and_o_are_one_shot_control_source_events(self) -> None:
+        router = BrowserInputRouter(clock_ns=self.clock)
+        router.heartbeat(sequence=0, focus=True, visible=True)
+        router.key_down("KeyP", sequence=1)
+        router.key_down("KeyO", sequence=2)
+        first = router.build_intent()
+        second = router.build_intent()
+
+        self.assertEqual(
+            first.discrete_events,
+            (
+                DiscreteEvent.TOGGLE_CONTROL_SOURCE,
+                DiscreteEvent.TOGGLE_GRIPPER_CLUTCH,
+            ),
+        )
+        self.assertEqual(second.discrete_events, ())
 
     def test_vim_x_z_and_brackets_use_the_requested_directions(self) -> None:
         self.router.key_down("ShiftLeft", sequence=1)
@@ -337,7 +362,134 @@ class InputRouterTests(unittest.TestCase):
         self.assertGreater(intent.translation_velocity_W_m_s[1], 0.0)
 
 
+class LeaderControlTests(unittest.TestCase):
+    def test_fk_skeleton_contains_arm_chain_and_visible_jaw_motion(self) -> None:
+        from so101_motion import SO101MotionPlanner
+
+        workspace = Path(__file__).resolve().parents[2]
+        planner = SO101MotionPlanner(
+            workspace / "SO-ARM100/Simulation/SO101/so101_new_calib.urdf"
+        )
+        pose = {**ARM_ZERO, "shoulder_lift": -50.0, "elbow_flex": 65.0, "gripper": 0.0}
+        closed = arm_pose_skeleton(planner, pose)
+        opened = arm_pose_skeleton(planner, {**pose, "gripper": 100.0})
+
+        self.assertIn(["base", "shoulder"], closed["segments"])
+        self.assertEqual(closed["joint_points"]["wrist_roll"], "gripper_root")
+        self.assertEqual(closed["joint_points"]["gripper"], "gripper_hinge")
+        self.assertEqual(closed["vector_points"]["gripper"], "moving_jaw")
+        self.assertEqual(
+            set(closed["helper_points"]), {"base", "fixed_jaw", "moving_jaw"}
+        )
+        self.assertEqual(len(set(closed["joint_points"].values())), 6)
+        self.assertIn(["gripper_root", "fixed_jaw"], closed["segments"])
+        self.assertTrue(all(
+            np.all(np.isfinite(point)) for point in closed["points"].values()
+        ))
+        self.assertFalse(np.allclose(
+            closed["points"]["moving_jaw"], opened["points"]["moving_jaw"]
+        ))
+        self.assertTrue(np.allclose(
+            closed["points"]["fixed_jaw"], opened["points"]["fixed_jaw"]
+        ))
+
+    def test_official_action_normalization_and_pickup_tolerance(self) -> None:
+        action = {
+            f"{name}.pos": float(index)
+            for index, name in enumerate((*ARM_ZERO, "gripper"))
+        }
+        pose = normalized_leader_pose(action)
+        follower = dict(pose)
+        follower["shoulder_lift"] += 4.0
+        follower["gripper"] += 7.0
+        errors = leader_alignment_errors(pose, follower, include_gripper=True)
+        self.assertTrue(
+            leader_is_aligned(
+                errors, arm_tolerance_deg=5.0, gripper_tolerance_units=8.0
+            )
+        )
+        follower["shoulder_lift"] += 2.0
+        errors = leader_alignment_errors(pose, follower, include_gripper=True)
+        self.assertFalse(
+            leader_is_aligned(
+                errors, arm_tolerance_deg=5.0, gripper_tolerance_units=8.0
+            )
+        )
+
+    def test_leader_reader_uses_official_get_action_and_disconnect(self) -> None:
+        calls = []
+
+        class FakeLeader:
+            def connect(self, calibrate=True):
+                calls.append(("connect", calibrate))
+
+            def get_action(self):
+                calls.append(("get_action",))
+                return {f"{name}.pos": 1.0 for name in (*ARM_ZERO, "gripper")}
+
+            def disconnect(self):
+                calls.append(("disconnect",))
+
+        reader = LeaderArmReader(FakeLeader)
+        reader.connect()
+        self.assertEqual(reader.read_pose()["wrist_roll"], 1.0)
+        time.sleep(0.025)
+        stats = reader.polling_stats()
+        reader.close()
+        self.assertEqual(calls[0], ("connect", False))
+        self.assertEqual(calls[-1], ("disconnect",))
+        self.assertGreaterEqual(calls.count(("get_action",)), 3)
+        self.assertEqual(stats["target_hz"], 260.0)
+        self.assertGreater(stats["actual_hz"], 100.0)
+
+    def test_leader_reader_rejects_polling_below_240_hz(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least 240 Hz"):
+            LeaderArmReader(lambda: object(), poll_rate_hz=120.0)
+
+
 class TransitionDispatchTests(unittest.TestCase):
+    def test_sampled_leader_pose_transition_moves_all_joints_and_gripper(self) -> None:
+        from so101_motion import SO101MotionPlanner
+
+        workspace = Path(__file__).resolve().parents[2]
+        planner = SO101MotionPlanner(
+            workspace / "SO-ARM100/Simulation/SO101/so101_new_calib.urdf"
+        )
+        measured = {
+            **ARM_ZERO,
+            "shoulder_lift": -50.0,
+            "elbow_flex": 65.0,
+            "gripper": 10.0,
+        }
+        leader = {
+            **measured,
+            "shoulder_pan": 8.0,
+            "shoulder_lift": -42.0,
+            "elbow_flex": 57.0,
+            "wrist_flex": 8.0,
+            "wrist_roll": 8.0,
+            "gripper": 30.0,
+        }
+        checked = []
+        plan = plan_joint_pose_transition(
+            planner,
+            measured,
+            leader,
+            MotionLimits(
+                control_rate_hz=20.0,
+                max_joint_speed_deg_s=120.0,
+                max_joint_acceleration_deg_s2=480.0,
+            ),
+            name="leader-pose",
+            segment_validator=lambda start, end: checked.append((dict(start), dict(end))),
+        )
+
+        self.assertEqual(checked[0][1], {name: leader[name] for name in ARM_JOINT_NAMES})
+        self.assertEqual(plan.final_sample.gripper_position, 30.0)
+        self.assertEqual(dict(plan.final_sample.joint_positions_deg), {
+            name: leader[name] for name in ARM_JOINT_NAMES
+        })
+
     def test_camera_view_reference_comes_from_home_not_measured_startup(self) -> None:
         home_pose = {**ARM_ZERO, "wrist_roll": 17.0}
         home = PresetArtifact(
@@ -1116,6 +1268,7 @@ class SemanticIKIntegrationTests(unittest.TestCase):
         }
 
     def test_position_only_reuses_official_lerobot_ik(self) -> None:
+        self.assertEqual(self.resolver.config.joint_limit_margin_deg, 1.0)
         latched = self.resolver.latch_from_measured(self.start)
         target = replace(
             latched,
@@ -1131,6 +1284,37 @@ class SemanticIKIntegrationTests(unittest.TestCase):
         )
         self.assertLess(solved.position_error_m, 0.0005)
         self.assertIsNone(solved.semantic_error_rad)
+
+    def test_leader_handoff_pose_can_jog_inward_from_wrist_margin(self) -> None:
+        measured = {
+            "shoulder_pan": 6.7,
+            "shoulder_lift": 12.9,
+            "elbow_flex": -17.1,
+            "wrist_flex": 93.8,
+            "wrist_roll": 32.5,
+            "gripper": 15.3,
+        }
+        latched = self.resolver.latch_from_measured(measured)
+        target = replace(
+            latched,
+            position_W_m=(
+                latched.position_W_m[0],
+                latched.position_W_m[1] + 0.001,
+                latched.position_W_m[2],
+            ),
+        )
+
+        solved = self.resolver.resolve(
+            target,
+            seed_joint_positions_deg=measured,
+            locked_joint_positions_deg={"wrist_roll": measured["wrist_roll"]},
+        )
+
+        self.assertLess(solved.joint_positions_deg["wrist_flex"], 93.8)
+        self.assertAlmostEqual(
+            solved.joint_positions_deg["wrist_roll"], 32.5, places=9
+        )
+        self.assertLess(solved.position_error_m, 0.0005)
 
     def test_elevation_roll_search_preserves_semantic_orientation(self) -> None:
         latched = self.resolver.latch_from_measured(self.start)
@@ -1540,9 +1724,51 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertIn('id="move-home"', page.text)
             self.assertIn('id="move-partial-home"', page.text)
             self.assertIn('id="move-fold"', page.text)
+            self.assertIn('id="control-source"', page.text)
+            self.assertIn('id="gripper-clutch"', page.text)
+            self.assertIn('id="pose-stage"', page.text)
+            self.assertIn('id="pose-svg"', page.text)
+            self.assertIn('id="pose-reset"', page.text)
+            self.assertIn('id="move-to-leader"', page.text)
+            self.assertIn('id="robot-action-bar"', page.text)
+            action_start = page.text.index('id="robot-action-bar"')
+            action_end = page.text.index('</section>', action_start)
+            action_bar = page.text[action_start:action_end]
+            self.assertIn('id="toggle-position"', action_bar)
+            self.assertNotIn('id="move-to-leader"', action_bar)
+            pose_start = page.text.index('id="pose-stage"')
+            pose_end = page.text.index('</div>', page.text.index('class="pose-actions"', pose_start))
+            pose_controls = page.text[pose_start:pose_end]
+            self.assertIn('id="move-to-leader"', pose_controls)
+            self.assertIn('id="pose-reset"', pose_controls)
+            self.assertIn('<h2>Status</h2>', page.text)
+            self.assertIn('id="status-control-source"', page.text)
+            self.assertLess(page.text.index('id="robot-action-bar"'), page.text.index('class="status-grid"'))
+            self.assertLess(page.text.index('id="robot-action-bar"'), page.text.index('class="panel workflow-panel"'))
+            status_start = page.text.index('<article class="panel state-panel">')
+            status_end = page.text.index('</article>', status_start)
+            status_panel = page.text[status_start:status_end]
+            self.assertNotIn('<button', status_panel)
+            self.assertIn("Pose alignment", page.text)
+            self.assertIn(">Control<", page.text)
+            self.assertNotIn("Focused keyboard control", page.text)
+            self.assertIn("keyboard / leader", page.text)
+            self.assertIn('"KeyO", "KeyP"', app_js)
+            self.assertIn('type: "toggle_control_source"', app_js)
+            self.assertIn('type: "toggle_gripper_clutch"', app_js)
             self.assertIn('id="control-roll-card"', page.text)
             self.assertIn('id="keyboard-control-panel"', page.text)
-            self.assertIn("hold Shift = level 5", page.text)
+            control_start = page.text.index('id="keyboard-control-panel"')
+            control_end = page.text.index('</article>', control_start)
+            self.assertNotIn('id="toggle-position"', page.text[control_start:control_end])
+            self.assertNotIn('id="control-speed" class="key-span-4', page.text)
+            self.assertIn('id="control-speed-card"', page.text)
+            self.assertIn('id="control-speed-status"', page.text)
+            self.assertIn('id="speed-slider"', page.text)
+            self.assertIn('min="1" max="5" step="1" value="3"', page.text)
+            self.assertNotIn('id="speed-levels"', page.text)
+            self.assertIn("grid-template-columns: repeat(5", styles_css)
+            self.assertIn('sequenced("key_down", { code: `Digit${level}` })', app_js)
             self.assertIn("R / E / T · −90° / +90° / 0° views", page.text)
             self.assertIn("J / K · −X / +X", page.text)
             self.assertIn("D / F · +Z / −Z", page.text)
@@ -1554,6 +1780,7 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertIn(".health-overloaded, .health-stalled", styles_css)
             self.assertIn("color: #fff7f7", styles_css)
             self.assertIn('event.code === "Space" || event.code === "KeyN"', app_js)
+            self.assertIn('latest.control_source === "leader"', app_js)
             self.assertIn('event.code === "Enter"', app_js)
             self.assertIn('sequenced("heartbeat", { focus: visible, visible })', app_js)
             self.assertNotIn("document.hasFocus()", app_js)
@@ -1565,7 +1792,7 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertNotIn("Left Shift = deadman", page.text)
             self.assertNotIn('setToggleCard("toggle-down"', app_js)
             self.assertIn("state.profile_boosted", app_js)
-            self.assertIn("(Shift level 5)", app_js)
+            self.assertIn("temporary maximum", app_js)
             self.assertIn('"Digit4", "Digit5"', app_js)
             self.assertIn("state.measured_joints?.wrist_roll", app_js)
             self.assertIn("wrist_roll_limits_deg", app_js)
@@ -1586,14 +1813,31 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertNotIn('id="xyz"', page.text)
             self.assertNotIn('id="jaw"', page.text)
             self.assertIn('id="toggle-position"', page.text)
+            self.assertIn('el("toggle-position").addEventListener("click"', app_js)
+            self.assertIn('.pose-actions button { min-height: 34px', styles_css)
             self.assertIn('id="health-strip"', page.text)
-            self.assertIn('Jog speed profile', page.text)
+            self.assertIn('class="action-speed"', page.text)
+            self.assertIn("justify-content: center", styles_css)
+            self.assertEqual(page.text.count('class="secondary jog-button"'), 12)
+            self.assertIn('data-jog-code="KeyJ"', page.text)
+            self.assertIn('data-jog-code="BracketRight"', page.text)
+            self.assertIn('button.addEventListener("pointerdown"', app_js)
+            self.assertIn('sequenced("key_up", { code })', app_js)
             self.assertIn(' units`', app_js)
             self.assertIn("height: 52px", styles_css)
             self.assertIn("overflow-y: auto", styles_css)
             self.assertIn("scrollbar-gutter: stable", styles_css)
             self.assertIn("global_camera_resolution", app_js)
             self.assertIn("wrist_camera_resolution", app_js)
+            self.assertIn("renderPoseAlignment(state)", app_js)
+            self.assertIn("if (!isActuated && !helperPoints.has(name)) return", app_js)
+            self.assertIn("options.opacity * .45", app_js)
+            self.assertIn('"marker-end": "url(#pose-arrowhead)"', app_js)
+            self.assertIn('event: "request_leader_pose"', app_js)
+            self.assertIn('poseStage.addEventListener("pointermove"', app_js)
+            self.assertIn('poseStage.addEventListener("wheel"', app_js)
+            self.assertIn('poseStage.addEventListener("dblclick"', app_js)
+            self.assertIn("grid-template-columns: minmax(440px, 1fr) minmax(320px, .72fr) minmax(540px, 1.18fr)", styles_css)
             self.assertEqual(client.get("/?ignored=1").status_code, 200)
             self.assertEqual(client.get("/sim-frame.jpg").status_code, 200)
             self.assertEqual(

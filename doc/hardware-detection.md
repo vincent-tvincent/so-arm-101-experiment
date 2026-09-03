@@ -137,12 +137,14 @@ request is now capped at 25 FPS during initial connection and role-local
 reconfiguration; requesting 30 FPS could open successfully and then degrade
 into repeated AVFoundation `status=False` reads.
 
-On August 5, a fresh physical connection again observed source 1 returning
-`640x360` while the role requested `640x480`; LeRobot stopped that camera read
-thread because the frame shape did not match. The fresh-server global default
-is therefore `640x360`. This changes only the startup selection: both camera
-resolution selectors remain independent and can be reassigned without changing
-torque or reconnecting the other role.
+On August 5, a fresh physical connection observed source 1 returning `640x360`
+while the role requested `640x480`; LeRobot stopped that camera read thread
+because the frame shape did not match. That observation previously led to a
+`640x360` global startup default. As of August 11, both camera roles instead
+default to the requested common `640x480` profile. If a selected source cannot
+provide it, connection fails visibly and the operator can choose a different
+resolution for that role without changing torque or reconnecting the other
+camera.
 
 During the same correction, `uvc-util` identified the global Arducam as
 `0x0c40:0x0454`. Its `auto-exposure-mode` was changed from manual value `1` to

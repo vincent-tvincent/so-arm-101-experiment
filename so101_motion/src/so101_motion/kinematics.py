@@ -55,6 +55,7 @@ class IKOptions:
     max_joint_travel_deg: float | None = None
     require_start_within_model_limits: bool = True
     locked_joint_positions_deg: Mapping[str, float] | None = None
+    allow_joint_margin_escape_from_seed: bool = False
 
     def __post_init__(self) -> None:
         if self.max_iterations < 1:
@@ -189,7 +190,25 @@ class SO101MotionPlanner:
         self._frame_kinematics: dict[str, RobotKinematics] = {
             self.target_frame_name: self._kinematics
         }
+        self._full_kinematics: RobotKinematics | None = None
         self._joint_limits_deg = self._read_urdf_joint_limits()
+        self._gripper_limit_deg = self._read_urdf_limit_deg(GRIPPER)
+
+    def _read_urdf_limit_deg(self, joint_name: str) -> tuple[float, float]:
+        root = ElementTree.parse(self.urdf_path).getroot()
+        joint = next(
+            (item for item in root.findall("joint") if item.attrib.get("name") == joint_name),
+            None,
+        )
+        if joint is None:
+            raise ValueError(f"URDF is missing joint {joint_name!r}")
+        limit = joint.find("limit")
+        if limit is None or "lower" not in limit.attrib or "upper" not in limit.attrib:
+            raise ValueError(f"URDF joint {joint_name!r} has no finite position limits")
+        lower, upper = np.rad2deg(
+            [float(limit.attrib["lower"]), float(limit.attrib["upper"])]
+        )
+        return float(lower), float(upper)
 
     def _read_urdf_joint_limits(self) -> dict[str, tuple[float, float]]:
         root = ElementTree.parse(self.urdf_path).getroot()
@@ -281,6 +300,46 @@ class SO101MotionPlanner:
             dtype=float,
         )
 
+    def forward_frames_with_gripper(
+        self,
+        joint_positions_deg: Mapping[str, float],
+        frame_names: Sequence[str],
+    ) -> dict[str, np.ndarray]:
+        """Return several frame transforms from one gripper-aware FK update.
+
+        LeRobot represents the real gripper feature in normalized units while
+        the URDF represents the same revolute joint in degrees. This applies
+        the same linear endpoint mapping used by the existing MuJoCo driver,
+        delegates FK to one LeRobot ``RobotKinematics`` instance, and reads all
+        requested frames from that solved robot state. The multi-frame adapter
+        avoids constructing or solving a separate kinematics model per link.
+        """
+
+        values = self._forward_values(joint_positions_deg)
+        if values.shape != (6,):
+            raise ValueError("joint_positions_deg must include gripper")
+        gripper_units = float(values[5])
+        lower, upper = self._gripper_limit_deg
+        gripper_deg = lower + (gripper_units / 100.0) * (upper - lower)
+        full_values = np.array([*values[:5], gripper_deg], dtype=float)
+        requested = tuple(frame_names)
+        if not requested or any(not isinstance(name, str) or not name for name in requested):
+            raise ValueError("frame_names must contain non-empty strings")
+        if self._full_kinematics is None:
+            self._full_kinematics = RobotKinematics(
+                urdf_path=str(self.urdf_path),
+                target_frame_name=self.target_frame_name,
+                joint_names=[*self.joint_names, GRIPPER],
+            )
+        self._full_kinematics.forward_kinematics(full_values)
+        return {
+            name: np.asarray(
+                self._full_kinematics.robot.get_T_world_frame(name),
+                dtype=float,
+            )
+            for name in requested
+        }
+
     def forward(
         self,
         joint_positions_deg: Sequence[float] | Mapping[str, float],
@@ -320,11 +379,24 @@ class SO101MotionPlanner:
     ) -> None:
         errors: list[str] = []
         for index, name in enumerate(self.joint_names):
-            lower, upper = self._joint_limits_deg[name]
-            lower += options.joint_limit_margin_deg
-            upper -= options.joint_limit_margin_deg
+            model_lower, model_upper = self._joint_limits_deg[name]
+            lower = model_lower + options.joint_limit_margin_deg
+            upper = model_upper - options.joint_limit_margin_deg
             value = float(joints_deg[index])
-            if not lower <= value <= upper:
+            seed = float(seed_deg[index])
+            escaping_lower_margin = (
+                options.allow_joint_margin_escape_from_seed
+                and model_lower <= seed < lower
+                and seed <= value <= lower
+            )
+            escaping_upper_margin = (
+                options.allow_joint_margin_escape_from_seed
+                and upper < seed <= model_upper
+                and upper <= value <= seed
+            )
+            if not (lower <= value <= upper) and not (
+                escaping_lower_margin or escaping_upper_margin
+            ):
                 errors.append(
                     f"{name}={value:.2f} deg is outside generated-target range "
                     f"[{lower:.2f}, {upper:.2f}] deg"
@@ -332,11 +404,11 @@ class SO101MotionPlanner:
 
             if (
                 options.max_joint_travel_deg is not None
-                and abs(value - float(seed_deg[index]))
+                and abs(value - seed)
                 > options.max_joint_travel_deg
             ):
                 errors.append(
-                    f"{name} travel {value - float(seed_deg[index]):+.2f} deg "
+                    f"{name} travel {value - seed:+.2f} deg "
                     f"exceeds {options.max_joint_travel_deg:.2f} deg"
                 )
 

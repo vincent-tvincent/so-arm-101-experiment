@@ -382,6 +382,60 @@ def plan_preset_transition(
     )
 
 
+def plan_joint_pose_transition(
+    planner: SO101MotionPlanner,
+    measured: Mapping[str, float],
+    target: Mapping[str, float],
+    limits: MotionLimits,
+    *,
+    name: str,
+    segment_validator: SegmentValidator | None = None,
+) -> MotionPlan:
+    """Preflight and time-parameterize one complete named joint pose."""
+
+    required = {*ARM_JOINTS, "gripper"}
+    missing = sorted(required.difference(target))
+    if missing:
+        raise ValueError(f"{name} target is missing joints: {missing}")
+    endpoint = {joint: float(target[joint]) for joint in ARM_JOINTS}
+    for joint, value in endpoint.items():
+        if not math.isfinite(value):
+            raise ValueError(f"{name} target {joint} is not finite")
+        lower, upper = planner.joint_limits_deg[joint]
+        if not lower <= value <= upper:
+            raise ValueError(
+                f"{name} target {joint}={value:.3f} is outside the URDF range "
+                f"[{lower:.3f}, {upper:.3f}] deg"
+            )
+    gripper = float(target["gripper"])
+    if not math.isfinite(gripper) or not 0.0 <= gripper <= 100.0:
+        raise ValueError(f"{name} target gripper must be within [0, 100]")
+    start = {joint: float(measured[joint]) for joint in ARM_JOINTS}
+    if segment_validator is not None:
+        segment_validator(start, endpoint)
+    achieved = planner.forward([*(endpoint[joint] for joint in ARM_JOINTS), gripper])
+    waypoint = WaypointResult(
+        target=CartesianTarget(
+            position_m=tuple(float(value) for value in achieved[:3, 3]),
+            gripper_position=gripper,
+            name=name,
+        ),
+        joint_positions_deg=endpoint,
+        gripper_position=gripper,
+        achieved_position_m=tuple(float(value) for value in achieved[:3, 3]),
+        position_error_m=0.0,
+        ik_iterations=0,
+        converged=True,
+    )
+    return generate_joint_trajectory(
+        start,
+        float(measured["gripper"]),
+        [waypoint],
+        limits,
+        metadata={"transition": "joint_pose", "name": name},
+    )
+
+
 class ActiveTransition:
     """Stream a preflighted plan, then hold its endpoint until measured arrival."""
 

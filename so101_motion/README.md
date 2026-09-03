@@ -107,6 +107,22 @@ where applicable. Group motor observations use LeRobot's public
 `sync_read(..., num_retry=...)` option with the configured minimum retry count,
 and rejected control requests remain visible without dropping the WebSocket.
 
+The center Pose alignment card shows a simplified LeRobot-FK skeleton for the
+measured follower (mint) and leader (amber), including normalized jaw opening.
+Only the six actuated joints receive sphere markers; link/tool helper frames
+are used for geometry but are not presented as joints.
+Leader mode overlays both arms and highlights the joint that most needs manual
+pickup correction. Every joint displays a leader-to-follower arrow, while
+keyboard mode attaches the drawings because the leader is
+not the active command source. Drag to rotate the virtual view, scroll to zoom,
+and double-click or use Reset view to restore it. View changes do not move the
+robot or alter either camera. Physical leader pickup defaults to ±15° for arm
+joints and ±20 jaw units. Arm pickup is independent from jaw pickup, so the
+five arm joints can follow while a mismatched jaw remains frozen. The
+alignment card can also preflight and minimum-jerk the follower to one sampled
+leader pose with a single button click. Both pickup tolerances remain
+configurable from the physical-server CLI.
+
 August 6 UI regression fix: removing an orientation-lock card must also remove
 its JavaScript render call. A stale `setToggleCard("toggle-down", ...)` call
 previously threw before camera setup rendering, which hid both source selectors
@@ -122,7 +138,10 @@ clear the workspace before launching:
 .venv/bin/python -m so101_motion.interactive.physical_server \
   --serial-port=/dev/cu.usbmodem5B610368921 \
   --robot-id=waveshare_follower \
-  --calibration-dir=calibration/so_follower
+  --calibration-dir=calibration/so_follower \
+  --leader-port=/dev/cu.usbmodem5B3D0428551 \
+  --leader-id=waveshare_leader \
+  --leader-calibration-dir=calibration/so_leader
 ```
 
 The process prints the plain loopback URL without opening the follower or any
@@ -132,6 +151,26 @@ N` slots. It does not call LeRobot's probing `find_cameras()` or capture setup
 previews. This deliberately does not pair FFmpeg AVFoundation names with
 OpenCV indices: the two index orders were observed to disagree on this Mac.
 Use `--camera-count=N` only when the metadata-derived slot count is wrong.
+
+The leader arguments are optional. When supplied, the runtime connects the
+official LeRobot `SOLeader` and exposes **P** to switch between Cartesian
+keyboard control and leader teleoperation. Switching never resets or moves the
+follower: returning to leader control waits for manual pose pickup first.
+Leader input is sampled independently at a 260 Hz requested rate (with a
+measured-rate warning below 240 Hz). A dedicated physical motion thread samples
+both keyboard intents and leader input, then sends either source through the
+same serialized follower dispatcher. It does not share the browser snapshot or
+JPEG worker pool. Follower read/write runs at 60 Hz, while camera sampling and
+browser publication run independently at 30 Hz. Use
+`--leader-poll-rate`, `--robot-control-fps`, and `--camera-fps` to override
+these best-effort targets. `--control-rate` remains an alias for
+`--robot-control-fps`. A 1000 Hz target is accepted even when the hardware can
+only sustain a lower achieved rate; the terminal reports measured rates.
+During leader control, **O** independently freezes or resumes gripper following;
+resume also waits for jaw pickup. A stall/overload replaces the unreachable
+goal with the measured hold pose and retains torque, while reliable-control
+faults such as an offline servo, servo error, or thermal/voltage fault still
+disable torque.
 
 The setup page independently selects a source and resolution for each of the
 global and wrist panels. Both default to the verified common `640x480` mode so
@@ -172,10 +211,11 @@ on its final `PHYSICAL_SETUP` / `Input stale` snapshot. Snapshot encoding is
 now validated once before fanout; an encoding bug is logged without treating
 the browser as disconnected.
 
-Both roles request their selected UI resolution at 30 FPS (default `640x480`).
-Dataset sampling remains independently
-controlled by `--dataset-fps=15`; do not pass `--camera-fps=15` because these
-cameras negotiate a 30 FPS mode and LeRobot correctly rejects that mismatch.
+Both roles request their selected UI resolution at the `--camera-fps` target
+(default 30 FPS and `640x480`). Dataset sampling remains independently
+controlled by `--dataset-fps=15`. If UVC/AVFoundation negotiates a different
+capture rate, the local LeRobot camera wrapper keeps that achieved rate and
+logs `camera_fps_negotiated` instead of rejecting the whole camera connection.
 
 The SOFollower combined observation method raises if any camera read fails.
 This runtime therefore composes LeRobot's public motor-bus and per-camera read

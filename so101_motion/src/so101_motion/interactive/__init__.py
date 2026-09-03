@@ -17,6 +17,15 @@ from .frames import (
 from .controller import InteractiveController, InteractiveSafetyError
 from .ik_worker import IKJobResult, LatestOnlyIKWorker
 from .input_router import BrowserInputRouter, InputRouterConfig
+from .leader_control import (
+    ControlSource,
+    LeaderArmReader,
+    arm_pose_skeleton,
+    leader_alignment_errors,
+    leader_is_aligned,
+    make_official_leader_factory,
+    normalized_leader_pose,
+)
 from .models import (
     ControlIntent,
     DiscreteEvent,
@@ -59,7 +68,9 @@ from .telemetry import ServoHealth, ServoHealthClassifier, ServoHealthState
 
 __all__ = [
     "BrowserInputRouter",
+    "arm_pose_skeleton",
     "ControlIntent",
+    "ControlSource",
     "DiscreteEvent",
     "IKJobResult",
     "InputRouterConfig",
@@ -73,6 +84,7 @@ __all__ = [
     "JointChordLimitResult",
     "JointChordLimiter",
     "LatestOnlyIKWorker",
+    "LeaderArmReader",
     "MotionLease",
     "MotionLeaseError",
     "OrientationMode",
@@ -110,6 +122,10 @@ __all__ = [
     "camera_plane_error_rad",
     "camera_plane_rotation",
     "gripper_to_tool_rotation",
+    "leader_alignment_errors",
+    "leader_is_aligned",
+    "make_official_leader_factory",
+    "normalized_leader_pose",
     "semantic_from_tool_rotation",
     "tool_rotation_from_semantic",
     "tool_to_gripper_rotation",

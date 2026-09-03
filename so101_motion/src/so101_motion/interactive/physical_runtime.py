@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import sys
@@ -27,6 +28,13 @@ from .artifacts import (
 from .controller import InteractiveController, InteractiveSafetyError
 from .hardware_io import HardwareIOExecutor
 from .input_router import BrowserInputRouter, InputRouterConfig
+from .leader_control import (
+    ControlSource,
+    LeaderArmReader,
+    arm_pose_skeleton,
+    leader_alignment_errors,
+    leader_is_aligned,
+)
 from .models import CommandDecision, DiscreteEvent, ReasonCode
 from .online_limiter import JawTargetIntegrator, JointChordLimiter
 from .semantic_ik import SemanticIKResolver
@@ -36,6 +44,7 @@ from .transitions import (
     bounded_transition_return,
     home_wrist_roll_reference_deg,
     plan_preset_transition,
+    plan_joint_pose_transition,
     plan_wrist_roll_transition,
     transition_rejection_reason,
 )
@@ -176,14 +185,54 @@ def default_camera_fourcc() -> str | None:
     return None if sys.platform == "darwin" else "MJPG"
 
 
-def _recovering_opencv_camera_type():
-    """Use LeRobot's camera API but reopen AVFoundation after sustained failure."""
+def _best_effort_opencv_camera_type():
+    """Return LeRobot's OpenCV camera with tolerant FPS negotiation.
+
+    LeRobot's normal width/height validation remains exact, but a requested
+    FPS is a scheduling target: UVC/AVFoundation may expose a lower supported
+    capture rate. Keep the negotiated rate instead of rejecting the camera.
+    """
 
     import cv2
     from lerobot.cameras.opencv import OpenCVCamera
     from lerobot.utils.errors import DeviceNotConnectedError
 
-    class RecoveringOpenCVCamera(OpenCVCamera):
+    class BestEffortOpenCVCamera(OpenCVCamera):
+        def _validate_fps(self) -> None:
+            if self.videocapture is None:
+                raise DeviceNotConnectedError(
+                    f"{self} videocapture is not initialized"
+                )
+            if self.fps is None:
+                raise ValueError(f"{self} FPS is not set")
+            requested_fps = float(self.fps)
+            success = self.videocapture.set(cv2.CAP_PROP_FPS, requested_fps)
+            actual_fps = float(self.videocapture.get(cv2.CAP_PROP_FPS))
+            if not math.isfinite(actual_fps) or actual_fps <= 0.0:
+                actual_fps = requested_fps
+            self.fps = actual_fps
+            if not success or not math.isclose(
+                requested_fps, actual_fps, rel_tol=1e-3
+            ):
+                LOGGER.warning(
+                    "camera_fps_negotiated camera=%s requested_fps=%.3f "
+                    "actual_fps=%.3f set_success=%s",
+                    getattr(self, "index_or_path", "unknown"),
+                    requested_fps,
+                    actual_fps,
+                    success,
+                )
+
+    return BestEffortOpenCVCamera
+
+
+def _recovering_opencv_camera_type():
+    """Use LeRobot's camera API but reopen AVFoundation after sustained failure."""
+
+    import cv2
+    from lerobot.utils.errors import DeviceNotConnectedError
+
+    class RecoveringOpenCVCamera(_best_effort_opencv_camera_type()):
         manages_own_recovery = True
 
         def connect(self, warmup: bool = True) -> None:
@@ -199,6 +248,7 @@ def _recovering_opencv_camera_type():
                     f"{self}: stop_event is not initialized before starting read loop"
                 )
             failures = 0
+            recovery_delay_s = 0.5
             while not stop_event.is_set():
                 try:
                     raw_frame = self._read_from_hardware()
@@ -209,6 +259,7 @@ def _recovering_opencv_camera_type():
                         self.latest_timestamp = captured_at
                     self.new_frame_event.set()
                     failures = 0
+                    recovery_delay_s = 0.5
                 except DeviceNotConnectedError:
                     break
                 except Exception as exc:
@@ -227,7 +278,7 @@ def _recovering_opencv_camera_type():
                     if capture is not None:
                         capture.release()
                     self.videocapture = None
-                    stop_event.wait(0.25)
+                    stop_event.wait(recovery_delay_s)
                     if stop_event.is_set():
                         break
                     try:
@@ -240,12 +291,15 @@ def _recovering_opencv_camera_type():
                         self.videocapture = replacement
                         self._configure_capture_settings()
                         LOGGER.warning(
-                            "Reopened %s after capture failure; torque unchanged",
+                            "Reopened %s after capture failure; torque unchanged; "
+                            "next repeated-failure backoff %.1f s",
                             self,
+                            min(8.0, recovery_delay_s * 2.0),
                         )
                     except Exception as reopen_exc:
                         LOGGER.warning("Could not reopen %s: %s", self, reopen_exc)
                     failures = 0
+                    recovery_delay_s = min(8.0, recovery_delay_s * 2.0)
 
     return RecoveringOpenCVCamera
 
@@ -365,10 +419,14 @@ def make_official_follower_factory(
             cameras=cameras,
         )
         robot = follower_type(config)
-        if "wrist" in cameras:
-            robot.cameras["wrist"] = _recovering_opencv_camera_type()(
-                cameras["wrist"]
+        best_effort_camera_type = _best_effort_opencv_camera_type()
+        for role, camera_config in cameras.items():
+            camera_type = (
+                _recovering_opencv_camera_type()
+                if role == "wrist"
+                else best_effort_camera_type
             )
+            robot.cameras[role] = camera_type(camera_config)
         _install_minimum_single_motor_retries(robot.bus, motor_io_retries)
         return robot
 
@@ -381,7 +439,7 @@ def make_official_camera_factory(
     """Build one official LeRobot OpenCV camera lazily for a role-local swap."""
 
     from lerobot.cameras import Cv2Backends
-    from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
+    from lerobot.cameras.opencv import OpenCVCameraConfig
 
     config = OpenCVCameraConfig(
         index_or_path=device.index,
@@ -391,7 +449,11 @@ def make_official_camera_factory(
         fourcc=device.fourcc,
         backend=(Cv2Backends.AVFOUNDATION if sys.platform == "darwin" else Cv2Backends.ANY),
     )
-    camera_type = _recovering_opencv_camera_type() if recovering else OpenCVCamera
+    camera_type = (
+        _recovering_opencv_camera_type()
+        if recovering
+        else _best_effort_opencv_camera_type()
+    )
     return lambda: camera_type(config)
 
 
@@ -408,6 +470,7 @@ class PhysicalRuntime:
         *,
         urdf_path: Path,
         robot_factory,
+        leader_factory=None,
         connection_confirmed: bool,
         camera_boundary_path: Path | None = None,
         camera_extrinsic_path: Path | None = None,
@@ -427,17 +490,39 @@ class PhysicalRuntime:
         camera_resolution_selection: Mapping[str, str] | None = None,
         motor_calibration_path: Path | None = None,
         simulation_scene_path: Path | None = None,
-        control_rate_hz: float = 20.0,
+        control_rate_hz: float = 60.0,
+        camera_target_fps: float = 30.0,
+        leader_poll_rate_hz: float = 260.0,
         connection_progress: Callable[[str], None] | None = None,
+        leader_pickup_tolerance_deg: float = 15.0,
+        leader_gripper_pickup_tolerance_units: float = 20.0,
     ) -> None:
         if connection_confirmed is not True:
             raise PermissionError("physical runtime requires browser confirmation")
         if not math.isfinite(float(control_rate_hz)) or control_rate_hz <= 0:
             raise ValueError("control_rate_hz must be positive and finite")
+        if not math.isfinite(float(camera_target_fps)) or camera_target_fps <= 0:
+            raise ValueError("camera_target_fps must be positive and finite")
+        if (
+            not math.isfinite(float(leader_poll_rate_hz))
+            or float(leader_poll_rate_hz) < 240.0
+        ):
+            raise ValueError("leader_poll_rate_hz must be finite and at least 240 Hz")
         if isinstance(dataset_fps, bool) or dataset_fps <= 0:
             raise ValueError("dataset_fps must be a positive integer")
         report_progress = connection_progress or (lambda _message: None)
         self.control_rate_hz = float(control_rate_hz)
+        self.camera_target_fps = float(camera_target_fps)
+        self._camera_publish_actual_fps = 0.0
+        self.leader_poll_rate_hz = float(leader_poll_rate_hz)
+        self._leader_pickup_tolerance_deg = float(leader_pickup_tolerance_deg)
+        self._leader_gripper_pickup_tolerance_units = float(
+            leader_gripper_pickup_tolerance_units
+        )
+        if self._leader_pickup_tolerance_deg <= 0.0:
+            raise ValueError("leader_pickup_tolerance_deg must be positive")
+        if self._leader_gripper_pickup_tolerance_units <= 0.0:
+            raise ValueError("leader_gripper_pickup_tolerance_units must be positive")
         self.camera_catalog = tuple(dict(item) for item in camera_catalog)
         self.camera_selection = dict(camera_selection or {})
         self.camera_resolution_options = tuple(
@@ -491,6 +576,24 @@ class PhysicalRuntime:
         self.executor.submit_torque_action(False, priority=-10).result(timeout=2.0)
         report_progress("Reading the initial joint pose and both camera frames...")
         initial = self.executor.submit_observation(priority=0).result(timeout=5.0)
+        self._leader_reader = (
+            None
+            if leader_factory is None
+            else LeaderArmReader(leader_factory, poll_rate_hz=self.leader_poll_rate_hz)
+        )
+        self._leader_finalizer = (
+            None
+            if self._leader_reader is None
+            else weakref.finalize(self, self._leader_reader.close)
+        )
+        self._leader_error: str | None = None
+        if self._leader_reader is not None:
+            try:
+                report_progress("Opening the SO-101 leader arm with official LeRobot I/O...")
+                self._leader_reader.connect()
+            except Exception as exc:
+                self._leader_error = f"{type(exc).__name__}: {exc}"
+                self._leader_reader.close()
         missing_camera_roles = set(required_camera_roles).difference(initial.cameras)
         if missing_camera_roles:
             missing = ", ".join(sorted(missing_camera_roles))
@@ -536,6 +639,19 @@ class PhysicalRuntime:
             safety_validator=validate_segment,
         )
         self.controller.initialize(initial.joint_positions)
+        self._control_source = ControlSource.KEYBOARD
+        self._leader_pose: dict[str, float] | None = None
+        self._pending_leader_pose_transition: dict[str, float] | None = None
+        self._leader_alignment_errors: dict[str, float] = {}
+        self._leader_pickup_required = False
+        self._gripper_clutch_frozen = False
+        self._gripper_pickup_required = False
+        self._protective_hold_joints: tuple[str, ...] = ()
+        self._leader_joint_limiter = JointChordLimiter(
+            ARM_JOINT_NAMES,
+            max_speed=120.0,
+            max_acceleration=480.0,
+        )
         artifact_hashes = {
             name: artifact.artifact_sha256
             for name, artifact in {
@@ -697,6 +813,7 @@ class PhysicalRuntime:
         self._previous_positions = dict(initial.joint_positions)
         self._previous_observation_ns = initial.read_complete_monotonic_ns
         self._last_telemetry_ns = 0
+        self._telemetry_future = None
         self._telemetry_registers = iter(
             ("Present_Load", "Present_Current", "Present_Temperature", "Present_Voltage", "Status", "Moving", "Torque_Enable")
         )
@@ -707,6 +824,12 @@ class PhysicalRuntime:
         self._lease_epoch: int | None = None
         self._last_decision: dict[str, object] | None = None
         self._last_tick_ns = time.monotonic_ns()
+        self._control_thread: threading.Thread | None = None
+        self._robot_control_actual_fps = 0.0
+        self._last_camera_observation_ns = initial.read_complete_monotonic_ns
+        self._camera_observation_period_ns = max(
+            1, int(1e9 / self.camera_target_fps)
+        )
         self._dispatch_deadline_ns = 0
         self._running = True
         self._render_error: str | None = None
@@ -763,6 +886,9 @@ class PhysicalRuntime:
                 self.executor.submit_torque_action(True, priority=-10).result(timeout=2.0)
                 self._lease_epoch = self.executor.acquire_motion("live_teleop")
                 self._armed = True
+                if self._control_source is ControlSource.LEADER:
+                    self._leader_pickup_required = True
+                    self._gripper_pickup_required = not self._gripper_clutch_frozen
             except Exception as exc:
                 self.disarm(f"arm request failed: {type(exc).__name__}: {exc}")
                 raise
@@ -806,6 +932,19 @@ class PhysicalRuntime:
                 resolution_key=str(message.get("camera_resolution", "")),
             )
             return
+        if kind in {"toggle_control_source", "toggle_gripper_clutch"}:
+            if not self._armed:
+                raise RuntimeError("enable follower torque before changing the live control source")
+            event = (
+                DiscreteEvent.TOGGLE_CONTROL_SOURCE
+                if kind == "toggle_control_source"
+                else DiscreteEvent.TOGGLE_GRIPPER_CLUTCH
+            )
+            with self._input_lock:
+                if not self.router.input_is_fresh():
+                    raise RuntimeError("focus this dashboard tab and wait for Input fresh")
+                self.router.queue_event(event)
+            return
         if kind == "authorize_transition":
             event = DiscreteEvent(str(message.get("event", "")))
             one_click_confirmed_events = {
@@ -844,12 +983,25 @@ class PhysicalRuntime:
                 DiscreteEvent.REQUEST_HOME,
                 DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
                 DiscreteEvent.REQUEST_FOLD,
+                DiscreteEvent.REQUEST_LEADER_POSE,
             }:
-                raise PermissionError("button transition only supports home or fold")
+                raise PermissionError(
+                    "button transition supports home, fold, or the sampled leader pose"
+                )
             if message.get("confirmed") is not True:
                 raise PermissionError("button transition requires explicit confirmation")
             if not self._armed:
-                raise RuntimeError("enable torque before requesting home or fold")
+                raise RuntimeError("enable torque before requesting a physical transition")
+            if (
+                event is DiscreteEvent.REQUEST_LEADER_POSE
+                and (
+                    self._control_source is not ControlSource.LEADER
+                    or self._leader_pose is None
+                )
+            ):
+                raise RuntimeError(
+                    "select leader control and wait for a live leader pose first"
+                )
             with self._input_lock:
                 if not self.router.input_is_fresh():
                     raise RuntimeError("focus this dashboard tab and wait for Input fresh")
@@ -857,6 +1009,8 @@ class PhysicalRuntime:
                     event,
                     time.monotonic_ns() + int(5e9),
                 )
+                if event is DiscreteEvent.REQUEST_LEADER_POSE:
+                    self._pending_leader_pose_transition = dict(self._leader_pose)
                 self.router.queue_event(event)
             return
         if kind == "marker_options":
@@ -1013,6 +1167,329 @@ class PhysicalRuntime:
                 "message": f"{role.title()} camera updated; follower and {peer_role} camera stayed connected.",
             }
 
+    def _toggle_control_source(self, measured: Mapping[str, float]) -> None:
+        """Switch source without moving, homing, or changing follower torque."""
+
+        self._active_transition = None
+        self._pending_lock_event = None
+        self.controller.initialize(measured)
+        self._leader_joint_limiter.reset()
+        if self._control_source is ControlSource.LEADER:
+            self._control_source = ControlSource.KEYBOARD
+            self._leader_pickup_required = False
+            self._gripper_pickup_required = False
+            target = self.controller.accepted_target
+            LOGGER.info(
+                "control_source_handoff source=leader destination=keyboard "
+                "measured_joints=%s latched_xyz_m=%s orientation_mode=%s "
+                "elevation_deg=%.3f wrist_roll_deg=%.3f torque_unchanged=true",
+                {
+                    name: round(float(measured[name]), 3)
+                    for name in (*ARM_JOINT_NAMES, "gripper")
+                },
+                tuple(round(float(value), 6) for value in target.position_W_m),
+                target.orientation_mode.value,
+                math.degrees(target.elevation_rad),
+                float(measured["wrist_roll"]),
+            )
+            self._last_decision = {
+                "accepted": True,
+                "reason_code": "CONTROL_SOURCE_KEYBOARD",
+                "message": "Keyboard control active at the current follower pose; torque was unchanged.",
+            }
+            return
+        if self._leader_reader is None or not self._leader_reader.connected:
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.LEADER_UNAVAILABLE.value,
+                "message": (
+                    "Leader control is unavailable"
+                    + (f": {self._leader_error}" if self._leader_error else "; start the server with --leader-port")
+                ),
+            }
+            return
+        self._control_source = ControlSource.LEADER
+        self._leader_pickup_required = True
+        self._gripper_pickup_required = not self._gripper_clutch_frozen
+        self._last_decision = {
+            "accepted": True,
+            "reason_code": ReasonCode.LEADER_PICKUP_REQUIRED.value,
+            "message": "Leader selected; match the leader to the follower pose before control is handed over.",
+        }
+
+    def _toggle_gripper_clutch(self, measured: Mapping[str, float]) -> None:
+        if self._control_source is not ControlSource.LEADER:
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": "GRIPPER_CLUTCH_KEYBOARD_MODE",
+                "message": "The O gripper clutch applies only while leader control is selected.",
+            }
+            return
+        self._gripper_clutch_frozen = not self._gripper_clutch_frozen
+        if self._gripper_clutch_frozen:
+            self._gripper_pickup_required = False
+            message = "Gripper frozen at its current follower position; arm joints still follow the leader."
+        else:
+            self._gripper_pickup_required = True
+            message = "Gripper follow requested; match the leader jaw to the follower jaw to resume without a jump."
+        self.controller.initialize(measured)
+        self._last_decision = {
+            "accepted": True,
+            "reason_code": "GRIPPER_FROZEN" if self._gripper_clutch_frozen else ReasonCode.LEADER_PICKUP_REQUIRED.value,
+            "message": message,
+        }
+
+    def _process_source_events(self, events, measured: Mapping[str, float]) -> bool:
+        processed = False
+        for event in events:
+            if event is DiscreteEvent.TOGGLE_CONTROL_SOURCE:
+                self._toggle_control_source(measured)
+                processed = True
+            elif event is DiscreteEvent.TOGGLE_GRIPPER_CLUTCH:
+                self._toggle_gripper_clutch(measured)
+                processed = True
+        return processed
+
+    def _pose_alignment_snapshot(
+        self, measured: Mapping[str, float]
+    ) -> dict[str, object]:
+        try:
+            follower_skeleton = arm_pose_skeleton(self.planner, measured)
+            keyboard_mode = self._control_source is ControlSource.KEYBOARD
+            leader_skeleton = (
+                follower_skeleton
+                if keyboard_mode
+                else (
+                    None
+                    if self._leader_pose is None
+                    else arm_pose_skeleton(self.planner, self._leader_pose)
+                )
+            )
+            errors = dict(self._leader_alignment_errors)
+            if self._leader_pickup_required:
+                gated_errors = {
+                    name: errors[name]
+                    for name in ARM_JOINT_NAMES
+                    if name in errors
+                }
+            elif self._gripper_pickup_required and "gripper" in errors:
+                gated_errors = {"gripper": errors["gripper"]}
+            elif self._gripper_clutch_frozen:
+                gated_errors = {
+                    name: errors[name]
+                    for name in ARM_JOINT_NAMES
+                    if name in errors
+                }
+            else:
+                gated_errors = errors
+            worst_joint = (
+                None
+                if not gated_errors
+                else max(gated_errors, key=lambda name: abs(gated_errors[name]))
+            )
+            tolerance = (
+                None
+                if worst_joint is None
+                else (
+                    self._leader_gripper_pickup_tolerance_units
+                    if worst_joint == "gripper"
+                    else self._leader_pickup_tolerance_deg
+                )
+            )
+            if keyboard_mode:
+                status = "keyboard_attached"
+            elif self._leader_pose is None:
+                status = "awaiting_leader_sample"
+            elif self._leader_pickup_required:
+                status = "pickup_required"
+            elif self._gripper_pickup_required:
+                status = "gripper_pickup_required"
+            else:
+                status = "following"
+            return {
+                "status": status,
+                "follower": follower_skeleton,
+                "leader": leader_skeleton,
+                "worst_joint": worst_joint,
+                "worst_joint_display": (
+                    None if worst_joint is None else DISPLAY_NAMES[worst_joint]
+                ),
+                "worst_error": (
+                    None if worst_joint is None else float(errors[worst_joint])
+                ),
+                "leader_correction": (
+                    None if worst_joint is None else -float(errors[worst_joint])
+                ),
+                "worst_tolerance": tolerance,
+                "errors": errors,
+                "arm_tolerance_deg": self._leader_pickup_tolerance_deg,
+                "gripper_tolerance_units": (
+                    self._leader_gripper_pickup_tolerance_units
+                ),
+            }
+        except Exception as exc:
+            return {
+                "status": "render_unavailable",
+                "message": f"{type(exc).__name__}: {exc}",
+                "follower": None,
+                "leader": None,
+                "errors": {},
+            }
+
+    def _enter_protective_hold(
+        self,
+        observation,
+        faults: list[Mapping[str, object]],
+    ) -> None:
+        """Replace an unreachable goal with the measured pose and keep torque on."""
+
+        measured = dict(observation.joint_positions)
+        names = tuple(str(item["display_name"]) for item in faults)
+        if names != self._protective_hold_joints:
+            self.executor.invalidate_motion_epoch_and_purge()
+            self._lease_epoch = self.executor.acquire_motion("live_teleop")
+            self.controller.initialize(measured)
+            self._leader_joint_limiter.reset()
+            self._dispatch_deadline_ns = time.monotonic_ns() + int(DISPATCH_IO_DEADLINE_S * 1e9)
+            try:
+                self._dispatch({f"{name}.pos": float(measured[name]) for name in ALL_JOINT_NAMES})
+            except Exception as exc:
+                LOGGER.warning("protective_hold_dispatch_failed error=%r", exc)
+            self._protective_hold_joints = names
+        if self._control_source is ControlSource.LEADER:
+            self._leader_pickup_required = True
+            if any("gripper" in str(item["display_name"]).casefold() for item in faults):
+                self._gripper_clutch_frozen = True
+                self._gripper_pickup_required = False
+        self._last_decision = {
+            "accepted": False,
+            "reason_code": ReasonCode.PROTECTIVE_HOLD.value,
+            "message": (
+                f"Protective hold at the last movable pose: {', '.join(names)}. "
+                "Torque remains enabled. Clear the obstruction; leader control resumes only after pickup alignment."
+            ),
+        }
+
+    def _leader_tick(self, observation, dt_s: float, intent) -> None:
+        assert self._leader_reader is not None
+        measured = dict(observation.joint_positions)
+        try:
+            leader = self._leader_reader.read_pose()
+        except Exception as exc:
+            self._leader_error = f"{type(exc).__name__}: {exc}"
+            self._leader_pickup_required = True
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.LEADER_UNAVAILABLE.value,
+                "message": f"Leader read failed; follower is holding with torque enabled: {self._leader_error}",
+            }
+            return
+        self._leader_pose = leader
+        errors = leader_alignment_errors(leader, measured, include_gripper=True)
+        self._leader_alignment_errors = errors
+        if self._leader_pickup_required:
+            arm_errors = {name: errors[name] for name in ARM_JOINT_NAMES}
+            if not leader_is_aligned(
+                arm_errors,
+                arm_tolerance_deg=self._leader_pickup_tolerance_deg,
+                gripper_tolerance_units=self._leader_gripper_pickup_tolerance_units,
+            ):
+                worst = max(arm_errors, key=lambda name: abs(arm_errors[name]))
+                self._last_decision = {
+                    "accepted": False,
+                    "reason_code": ReasonCode.LEADER_PICKUP_REQUIRED.value,
+                    "message": (
+                        f"Match leader {worst} to follower: error {errors[worst]:+.1f} "
+                        f"{'units' if worst == 'gripper' else 'deg'}; follower remains frozen."
+                    ),
+                }
+                return
+            self._leader_pickup_required = False
+            self._leader_joint_limiter.reset()
+        if self._gripper_pickup_required and not self._gripper_clutch_frozen:
+            gripper_error = leader["gripper"] - measured["gripper"]
+            if abs(gripper_error) <= self._leader_gripper_pickup_tolerance_units:
+                self._gripper_pickup_required = False
+
+        limits = getattr(self.planner, "joint_limits_deg", {})
+        outside = [
+            f"{name}={leader[name]:.1f} outside [{limits[name][0]:.1f}, {limits[name][1]:.1f}]"
+            for name in ARM_JOINT_NAMES
+            if name in limits and not limits[name][0] <= leader[name] <= limits[name][1]
+        ]
+        if outside:
+            self._leader_pickup_required = True
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.JOINT_LIMIT.value,
+                "message": "Leader target rejected: " + "; ".join(outside),
+            }
+            return
+        if not 0.0 <= leader["gripper"] <= 100.0:
+            self._gripper_clutch_frozen = True
+            self._gripper_pickup_required = False
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.JOINT_LIMIT.value,
+                "message": (
+                    f"Leader gripper target {leader['gripper']:.1f} is outside [0, 100]; "
+                    "arm following is paused and the gripper clutch was frozen."
+                ),
+            }
+            return
+        proposal = self._leader_joint_limiter.propose(
+            {name: measured[name] for name in ARM_JOINT_NAMES},
+            {name: leader[name] for name in ARM_JOINT_NAMES},
+            dt_s=dt_s,
+        )
+        if not proposal.feasible:
+            self._leader_joint_limiter.brake(dt_s=dt_s)
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.RATE_LIMIT.value,
+                "message": proposal.message,
+            }
+            return
+        target = dict(proposal.joint_positions)
+        if self.camera_boundary is not None:
+            assessment = self.camera_boundary.assess_joint_segment(
+                self.planner, measured, target
+            )
+            if assessment.hazardous:
+                self._leader_pickup_required = True
+                self._last_decision = {
+                    "accepted": False,
+                    "reason_code": ReasonCode.CAMERA_BOUNDARY.value,
+                    "message": "Leader target was stopped by the wrist-camera safety boundary.",
+                }
+                return
+        action = {f"{name}.pos": value for name, value in target.items()}
+        if not self._gripper_clutch_frozen and not self._gripper_pickup_required:
+            action["gripper.pos"] = leader["gripper"]
+        returned = dict(self._dispatch(action))
+        self._leader_joint_limiter.commit(proposal)
+        self.controller.initialize(
+            {**measured, **{name.removesuffix(".pos"): value for name, value in returned.items()}}
+        )
+        target_state = self.controller.accepted_target
+        assert target_state is not None
+        decision = CommandDecision(
+            accepted=True,
+            reason_code=ReasonCode.OK,
+            message="following official LeRobot SO-101 leader action",
+            user_desired_target=target_state,
+            accepted_achievable_target=target_state,
+            sparse_action=returned,
+        )
+        self._last_decision = {
+            "accepted": True,
+            "reason_code": ReasonCode.OK.value,
+            "message": decision.message,
+            "write_keys": list(returned),
+        }
+        self._record_tick(intent, decision, observation)
+        self._controller_event_sequence += 1
+
     def _dispatch(self, action: Mapping[str, float]) -> Mapping[str, float]:
         if not self._armed or self._lease_epoch is None:
             raise RuntimeError("physical hardware is not armed")
@@ -1033,7 +1510,10 @@ class PhysicalRuntime:
     def _configuration_snapshot(self) -> dict[str, object]:
         return {
             "backend": "physical",
+            "control_source": self._control_source.value,
             "control_rate_hz": self.control_rate_hz,
+            "camera_target_fps": self.camera_target_fps,
+            "leader_poll_rate_hz": self.leader_poll_rate_hz,
             "camera_boundary_loaded": self.camera_boundary is not None,
             "camera_extrinsic_loaded": self.camera_extrinsic is not None,
             "camera_motion_envelope_loaded": self.camera_motion_envelope is not None,
@@ -1081,6 +1561,18 @@ class PhysicalRuntime:
         self._previous_observation_ns = now_ns
 
     def _poll_telemetry(self, now_ns: int) -> None:
+        pending = self._telemetry_future
+        if pending is not None:
+            if not pending.done():
+                return
+            self._telemetry_future = None
+            try:
+                sample = pending.result()
+                self._telemetry[sample.register] = dict(sample.values)
+                self._telemetry_times[sample.register] = sample.sample_monotonic_ns
+                self._telemetry_read_failures = 0
+            except Exception:
+                self._telemetry_read_failures += 1
         if now_ns - self._last_telemetry_ns < int(0.04e9):
             return
         try:
@@ -1091,26 +1583,31 @@ class PhysicalRuntime:
             )
             register = next(self._telemetry_registers)
         try:
-            sample = self.executor.submit_named_telemetry(
+            self._telemetry_future = self.executor.submit_named_telemetry(
                 register,
                 priority=40,
                 deadline_monotonic_ns=now_ns + int(0.15e9),
-            ).result(timeout=0.2)
-            self._telemetry[register] = dict(sample.values)
-            self._telemetry_times[register] = sample.sample_monotonic_ns
-            self._telemetry_read_failures = 0
+            )
         except Exception:
             self._telemetry_read_failures += 1
         self._last_telemetry_ns = now_ns
 
     def _tick_sync(self, intent, dt_s: float) -> None:
         with self._state_lock:
+            now_ns = time.monotonic_ns()
+            include_cameras = (
+                now_ns - self._last_camera_observation_ns
+                >= self._camera_observation_period_ns
+            )
             observation = self.executor.submit_observation(
                 priority=10,
                 deadline_monotonic_ns=(
                     time.monotonic_ns() + int(OBSERVATION_IO_DEADLINE_S * 1e9)
                 ),
+                include_cameras=include_cameras,
             ).result(timeout=OBSERVATION_RESULT_TIMEOUT_S)
+            if include_cameras:
+                self._last_camera_observation_ns = observation.read_complete_monotonic_ns
             self._latest_observation = observation
             # Preserve the most recent valid role frame across an isolated
             # timeout. The snapshot still reports the current camera error;
@@ -1134,24 +1631,26 @@ class PhysicalRuntime:
             if not self._armed:
                 self._handle_workflow_events(intent.discrete_events, observation.joint_positions)
                 return
+            if self._process_source_events(
+                intent.discrete_events, observation.joint_positions
+            ):
+                return
             self._dispatch_deadline_ns = (
                 time.monotonic_ns() + int(DISPATCH_IO_DEADLINE_S * 1e9)
             )
-            hard_fault = next(
-                (
-                    value
-                    for value in self._health.values()
-                    if value["state"]
-                    in {
-                        ServoHealthState.STALLED.value,
-                        ServoHealthState.OVERLOADED.value,
-                        ServoHealthState.SERVO_FAULT.value,
-                        ServoHealthState.OFFLINE.value,
-                        ServoHealthState.THERMAL_OR_VOLTAGE_FAULT.value,
-                    }
-                ),
-                None,
-            )
+            hard_faults = [
+                value
+                for value in self._health.values()
+                if value["state"]
+                in {
+                    ServoHealthState.STALLED.value,
+                    ServoHealthState.OVERLOADED.value,
+                    ServoHealthState.SERVO_FAULT.value,
+                    ServoHealthState.OFFLINE.value,
+                    ServoHealthState.THERMAL_OR_VOLTAGE_FAULT.value,
+                }
+            ]
+            hard_fault = hard_faults[0] if hard_faults else None
             if self._replay_active and hard_fault is not None:
                 self.executor.invalidate_motion_epoch_and_purge()
                 self.executor.submit_torque_action(False, priority=-20)
@@ -1160,8 +1659,23 @@ class PhysicalRuntime:
                 )
                 return
             if hard_fault is not None:
-                self.disarm(f"{hard_fault['display_name']}: {hard_fault['state']}")
+                immediate = next(
+                    (
+                        value for value in hard_faults
+                        if value["state"] in {
+                            ServoHealthState.SERVO_FAULT.value,
+                            ServoHealthState.OFFLINE.value,
+                            ServoHealthState.THERMAL_OR_VOLTAGE_FAULT.value,
+                        }
+                    ),
+                    None,
+                )
+                if immediate is not None:
+                    self.disarm(f"{immediate['display_name']}: {immediate['state']}")
+                    return
+                self._enter_protective_hold(observation, hard_faults)
                 return
+            self._protective_hold_joints = ()
             self._handle_workflow_events(intent.discrete_events, observation.joint_positions)
             if not self._armed:
                 return
@@ -1249,13 +1763,19 @@ class PhysicalRuntime:
                         ),
                     }
                 return
+            if self._control_source is ControlSource.LEADER:
+                self._leader_tick(observation, dt_s, intent)
+                return
             handled = {
+                DiscreteEvent.TOGGLE_CONTROL_SOURCE,
+                DiscreteEvent.TOGGLE_GRIPPER_CLUTCH,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
                 DiscreteEvent.WRIST_ROLL_REFERENCE,
                 DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,
                 DiscreteEvent.REQUEST_HOME,
                 DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
                 DiscreteEvent.REQUEST_FOLD,
+                DiscreteEvent.REQUEST_LEADER_POSE,
             }
             intent = replace(
                 intent,
@@ -1525,6 +2045,7 @@ class PhysicalRuntime:
                 DiscreteEvent.REQUEST_HOME,
                 DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST,
                 DiscreteEvent.REQUEST_FOLD,
+                DiscreteEvent.REQUEST_LEADER_POSE,
             }
         ]
         if not requested:
@@ -1603,6 +2124,24 @@ class PhysicalRuntime:
                     segment_validator=self._validate_physical_segment,
                 )
                 name = f"wrist-roll {absolute_roll:+.1f} deg"
+            elif event is DiscreteEvent.REQUEST_LEADER_POSE:
+                sampled_leader = self._pending_leader_pose_transition
+                self._pending_leader_pose_transition = None
+                if sampled_leader is None:
+                    raise ValueError("no sampled leader pose is available")
+                plan = plan_joint_pose_transition(
+                    self.planner,
+                    measured,
+                    sampled_leader,
+                    MotionLimits(
+                        control_rate_hz=self.control_rate_hz,
+                        max_joint_speed_deg_s=PRESET_MAX_SPEED_DEG_S,
+                        max_joint_acceleration_deg_s2=PRESET_MAX_ACCELERATION_DEG_S2,
+                    ),
+                    name="leader-pose",
+                    segment_validator=self._validate_physical_segment,
+                )
+                name = "leader-pose"
             else:
                 preserve_wrist = (
                     event is DiscreteEvent.REQUEST_HOME_PRESERVE_WRIST
@@ -1634,6 +2173,12 @@ class PhysicalRuntime:
                 )
                 name = "partial-home" if preserve_wrist else preset_name
             self._active_transition = ActiveTransition(plan, name)
+            if self._control_source is ControlSource.LEADER:
+                # The preset/view transition intentionally moved the follower
+                # away from the leader. Require a fresh manual pickup after it
+                # completes instead of snapping back to the old leader pose.
+                self._leader_pickup_required = True
+                self._gripper_pickup_required = not self._gripper_clutch_frozen
             LOGGER.info(
                 "transition_started name=%s samples=%d measured=%s final_target=%s",
                 name,
@@ -1669,8 +2214,12 @@ class PhysicalRuntime:
             if assessment.hazardous:
                 raise ValueError("wrist-camera contact boundary rejected transition")
 
-    async def run(self, publish: Callable[[dict[str, object]], Awaitable[None]]) -> None:
+    def _control_loop_sync(self) -> None:
+        """Run both keyboard and leader motion outside browser/camera workers."""
+
         period_s = 1.0 / self.control_rate_hz
+        rate_window_started = time.monotonic()
+        rate_window_cycles = 0
         while self._running:
             started = time.monotonic()
             now_ns = time.monotonic_ns()
@@ -1679,14 +2228,87 @@ class PhysicalRuntime:
             with self._input_lock:
                 intent = self.router.build_intent(now_ns=now_ns)
             try:
-                await asyncio.to_thread(self._tick_sync, intent, dt_s)
+                self._tick_sync(intent, dt_s)
             except TimeoutError as exc:
-                await asyncio.to_thread(self._pause_after_io_timeout, exc)
+                self._pause_after_io_timeout(exc)
             except Exception as exc:
-                await asyncio.to_thread(self.disarm, f"physical control fault: {type(exc).__name__}: {exc}")
-            await publish(await asyncio.to_thread(self.snapshot))
+                self.disarm(
+                    f"physical control fault: {type(exc).__name__}: {exc}"
+                )
+            rate_window_cycles += 1
+            rate_elapsed = time.monotonic() - rate_window_started
+            if rate_elapsed >= 5.0:
+                self._robot_control_actual_fps = rate_window_cycles / rate_elapsed
+                leader_stats = (
+                    None
+                    if self._leader_reader is None
+                    else self._leader_reader.polling_stats()
+                )
+                measured_leader_hz = (
+                    None
+                    if leader_stats is None
+                    else float(leader_stats["actual_hz"])
+                )
+                log_rate = (
+                    LOGGER.warning
+                    if measured_leader_hz is not None and measured_leader_hz < 240.0
+                    else LOGGER.info
+                )
+                log_rate(
+                    "control_rates follower_hz=%.1f target_follower_hz=%.1f "
+                    "leader_hz=%s target_leader_hz=%.1f%s",
+                    self._robot_control_actual_fps,
+                    self.control_rate_hz,
+                    "n/a"
+                    if measured_leader_hz is None
+                    else f"{measured_leader_hz:.1f}",
+                    self.leader_poll_rate_hz,
+                    " leader serial I/O is below 240 Hz"
+                    if measured_leader_hz is not None and measured_leader_hz < 240.0
+                    else "",
+                )
+                rate_window_started = time.monotonic()
+                rate_window_cycles = 0
             remaining = period_s - (time.monotonic() - started)
             if remaining > 0:
+                time.sleep(remaining)
+
+    async def run(self, publish: Callable[[dict[str, object]], Awaitable[None]]) -> None:
+        # Give physical motion its own scheduler. Keyboard intents and leader
+        # samples enter the same motion-critical tick and serialized follower
+        # dispatcher; browser snapshots, JPEG work, and WebSocket fanout never
+        # run on this thread or in its executor pool.
+        if self._control_thread is not None and self._control_thread.is_alive():
+            raise RuntimeError("physical control loop is already running")
+        self._control_thread = threading.Thread(
+            target=self._control_loop_sync,
+            name="so101-motion-control",
+            daemon=True,
+        )
+        self._control_thread.start()
+
+        period_s = 1.0 / self.camera_target_fps
+        rate_window_started = time.monotonic()
+        rate_window_frames = 0
+        while self._running:
+            started = time.monotonic()
+            try:
+                await publish(await asyncio.to_thread(self.snapshot))
+            except Exception as exc:
+                LOGGER.warning("browser_snapshot_publish_failed error=%r", exc)
+            rate_window_frames += 1
+            rate_elapsed = time.monotonic() - rate_window_started
+            if rate_elapsed >= 5.0:
+                self._camera_publish_actual_fps = rate_window_frames / rate_elapsed
+                LOGGER.info(
+                    "camera_rate camera_fps=%.1f target_camera_fps=%.1f",
+                    self._camera_publish_actual_fps,
+                    self.camera_target_fps,
+                )
+                rate_window_started = time.monotonic()
+                rate_window_frames = 0
+            remaining = period_s - (time.monotonic() - started)
+            if remaining > 0.0:
                 await asyncio.sleep(remaining)
 
     def _pause_after_io_timeout(self, exc: TimeoutError) -> None:
@@ -1723,10 +2345,54 @@ class PhysicalRuntime:
             # JSON containers, otherwise the first physical snapshot fails
             # serialization and the setup page never completes its handoff.
             measured = dict(observation.joint_positions)
+            pose_alignment = self._pose_alignment_snapshot(measured)
             return {
                 "type": "session_snapshot",
                 "backend": "physical",
                 "armed": self._armed,
+                "control_source": getattr(self, "_control_source", ControlSource.KEYBOARD).value,
+                "leader_available": (
+                    getattr(self, "_leader_reader", None) is not None
+                    and self._leader_reader.connected
+                ),
+                "leader_error": getattr(self, "_leader_error", None),
+                "leader_polling": (
+                    None
+                    if getattr(self, "_leader_reader", None) is None
+                    else self._leader_reader.polling_stats()
+                ),
+                "rate_targets": {
+                    "robot_control_fps": getattr(self, "control_rate_hz", 60.0),
+                    "camera_fps": getattr(self, "camera_target_fps", 30.0),
+                    "leader_poll_hz": getattr(self, "leader_poll_rate_hz", 260.0),
+                },
+                "camera_publish_actual_fps": getattr(
+                    self, "_camera_publish_actual_fps", 0.0
+                ),
+                "robot_control_actual_fps": getattr(
+                    self, "_robot_control_actual_fps", 0.0
+                ),
+                "leader_pickup_required": getattr(self, "_leader_pickup_required", False),
+                "leader_pose": (
+                    None
+                    if getattr(self, "_leader_pose", None) is None
+                    else dict(self._leader_pose)
+                ),
+                "leader_alignment_errors": dict(
+                    getattr(self, "_leader_alignment_errors", {})
+                ),
+                "leader_pickup_tolerance_deg": getattr(
+                    self, "_leader_pickup_tolerance_deg", 15.0
+                ),
+                "leader_gripper_pickup_tolerance_units": getattr(
+                    self, "_leader_gripper_pickup_tolerance_units", 20.0
+                ),
+                "gripper_clutch_frozen": getattr(self, "_gripper_clutch_frozen", False),
+                "gripper_pickup_required": getattr(self, "_gripper_pickup_required", False),
+                "protective_hold_joints": list(
+                    getattr(self, "_protective_hold_joints", ())
+                ),
+                "pose_alignment": pose_alignment,
                 "control_client_connected": self._control_client_id is not None,
                 "input_fresh": input_fresh,
                 "profile": profile,
@@ -1818,11 +2484,22 @@ class PhysicalRuntime:
     def close(self) -> None:
         self._running = False
         self._software_abort_requested.set()
+        control_thread = getattr(self, "_control_thread", None)
+        if (
+            control_thread is not None
+            and control_thread.is_alive()
+            and control_thread is not threading.current_thread()
+        ):
+            control_thread.join(timeout=2.0)
         self.disarm("physical server stopped")
         if self._replay_thread is not None and self._replay_thread.is_alive():
             self._replay_thread.join(timeout=3.0)
         self.executor.close()
         self._executor_finalizer.detach()
+        if self._leader_reader is not None:
+            self._leader_reader.close()
+        if self._leader_finalizer is not None:
+            self._leader_finalizer.detach()
         if self.recorder is not None:
             self.recorder.abort("physical server stopped")
         if self._dataset is not None:

@@ -65,6 +65,8 @@ class JogProfileName(str, Enum):
 
 
 class DiscreteEvent(str, Enum):
+    TOGGLE_CONTROL_SOURCE = "toggle_control_source"
+    TOGGLE_GRIPPER_CLUTCH = "toggle_gripper_clutch"
     TOGGLE_POSITION_ONLY = "toggle_position_only"
     ALIGN_STRAIGHT_DOWN = "align_straight_down"
     TOGGLE_DOWN_LOCK = "toggle_down_lock"
@@ -76,6 +78,7 @@ class DiscreteEvent(str, Enum):
     REQUEST_HOME = "request_home"
     REQUEST_HOME_PRESERVE_WRIST = "request_home_preserve_wrist"
     REQUEST_FOLD = "request_fold"
+    REQUEST_LEADER_POSE = "request_leader_pose"
     MARK_CRITICAL_POINT = "mark_critical_point"
     REMOVE_CRITICAL_POINT = "remove_critical_point"
     GENERATE_TRAJECTORIES = "generate_trajectories"
@@ -115,6 +118,9 @@ class ReasonCode(str, Enum):
     DISPATCH_FAILED = "DISPATCH_FAILED"
     STALE_GENERATION = "STALE_GENERATION"
     MOTION_LEASE_INVALID = "MOTION_LEASE_INVALID"
+    LEADER_UNAVAILABLE = "LEADER_UNAVAILABLE"
+    LEADER_PICKUP_REQUIRED = "LEADER_PICKUP_REQUIRED"
+    PROTECTIVE_HOLD = "PROTECTIVE_HOLD"
 
 
 @dataclass(frozen=True, slots=True)

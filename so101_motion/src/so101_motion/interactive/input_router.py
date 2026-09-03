@@ -75,6 +75,8 @@ _MOTION_KEYS = {
 }
 
 _EVENT_KEYS = {
+    "KeyP": DiscreteEvent.TOGGLE_CONTROL_SOURCE,
+    "KeyO": DiscreteEvent.TOGGLE_GRIPPER_CLUTCH,
     "Tab": DiscreteEvent.TOGGLE_POSITION_ONLY,
     "KeyR": DiscreteEvent.WRIST_ROLL_REFERENCE_MINUS_90,
     "KeyE": DiscreteEvent.WRIST_ROLL_REFERENCE_PLUS_90,

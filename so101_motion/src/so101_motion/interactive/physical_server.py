@@ -13,6 +13,7 @@ from .physical_runtime import (
     default_camera_fourcc,
     make_official_follower_factory,
 )
+from .leader_control import make_official_leader_factory
 from .server import create_app
 
 
@@ -25,7 +26,7 @@ CAMERA_RESOLUTION_OPTIONS: tuple[dict[str, object], ...] = (
     {"key": "1920x1080", "label": "1920 x 1080", "width": 1920, "height": 1080},
     {"key": "2592x1944", "label": "2592 x 1944", "width": 2592, "height": 1944},
 )
-DEFAULT_CAMERA_RESOLUTIONS = {"global": "640x360", "wrist": "640x480"}
+DEFAULT_CAMERA_RESOLUTIONS = {"global": "640x480", "wrist": "640x480"}
 
 
 def _camera_catalog(
@@ -80,7 +81,7 @@ def _selected_device_config(
     item: Mapping[str, object],
     *,
     role: str,
-    verified_fps: int,
+    verified_fps: float,
     resolution_key: str | None = None,
 ) -> CameraDeviceConfig:
     name = str(item["name"])
@@ -99,10 +100,11 @@ def _selected_device_config(
     # The mounted 1e45:0209 wrist camera's verified 1920x1080 mode is 25 FPS.
     # Requesting the shared 30 FPS default at that resolution can open
     # successfully and then produce repeated status=False reads on AVFoundation.
+    requested_capture_fps = max(1, int(round(float(verified_fps))))
     effective_fps = (
-        min(int(verified_fps), 25)
+        min(requested_capture_fps, 25)
         if role == "wrist" and selected_key == "1920x1080"
-        else int(verified_fps)
+        else requested_capture_fps
     )
     return CameraDeviceConfig(
         index=index,
@@ -167,6 +169,20 @@ def _parser() -> argparse.ArgumentParser:
         default=workspace / "calibration/so_follower",
     )
     parser.add_argument(
+        "--leader-port",
+        help="optional SO-101 leader serial port; enables P source switching",
+    )
+    parser.add_argument("--leader-id", default="waveshare_leader")
+    parser.add_argument(
+        "--leader-calibration-dir",
+        type=Path,
+        default=workspace / "calibration/so_leader",
+    )
+    parser.add_argument("--leader-pickup-tolerance-deg", type=float, default=15.0)
+    parser.add_argument(
+        "--leader-gripper-pickup-tolerance-units", type=float, default=20.0
+    )
+    parser.add_argument(
         "--global-camera",
         help="optional initial UI selection by exact OpenCV index",
     )
@@ -176,9 +192,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--camera-fps",
-        type=int,
-        default=30,
-        help="hardware capture request for both cameras (dataset FPS is separate)",
+        type=float,
+        default=30.0,
+        help=(
+            "best-effort camera capture, sampling, and browser-delivery target "
+            "for both cameras (default: 30 FPS; dataset FPS is separate)"
+        ),
     )
     parser.add_argument(
         "--camera-count",
@@ -243,7 +262,23 @@ def _parser() -> argparse.ArgumentParser:
             "physical camera/follower connection is not blocked by MuJoCo startup"
         ),
     )
-    parser.add_argument("--control-rate", type=float, default=20.0)
+    parser.add_argument(
+        "--robot-control-fps",
+        "--control-rate",
+        dest="robot_control_fps",
+        type=float,
+        default=60.0,
+        help=(
+            "best-effort follower observation/command target (default: 60 Hz; "
+            "--control-rate is a compatibility alias)"
+        ),
+    )
+    parser.add_argument(
+        "--leader-poll-rate",
+        type=float,
+        default=260.0,
+        help="independent leader serial polling target (default 260 Hz); minimum 240 Hz",
+    )
     parser.add_argument("--ui-port", type=int, default=8765)
     return parser
 
@@ -294,9 +329,19 @@ def main() -> int:
             motor_io_retries=args.motor_io_retries,
             max_relative_target=args.max_relative_target,
         )
+        leader_factory = (
+            None
+            if not args.leader_port
+            else make_official_leader_factory(
+                port=args.leader_port,
+                robot_id=args.leader_id,
+                calibration_dir=args.leader_calibration_dir.resolve(),
+            )
+        )
         return PhysicalRuntime(
             urdf_path=args.urdf.resolve(),
             robot_factory=factory,
+            leader_factory=leader_factory,
             connection_confirmed=True,
             camera_boundary_path=(
                 args.camera_boundary.resolve() if args.camera_boundary else None
@@ -332,8 +377,14 @@ def main() -> int:
                 args.calibration_dir / f"{args.robot_id}.json"
             ).resolve(),
             simulation_scene_path=(args.scene.resolve() if args.scene else None),
-            control_rate_hz=args.control_rate,
+            control_rate_hz=args.robot_control_fps,
+            camera_target_fps=args.camera_fps,
+            leader_poll_rate_hz=args.leader_poll_rate,
             connection_progress=report_connection_progress,
+            leader_pickup_tolerance_deg=args.leader_pickup_tolerance_deg,
+            leader_gripper_pickup_tolerance_units=(
+                args.leader_gripper_pickup_tolerance_units
+            ),
         )
 
     runtime = PhysicalRuntimeBootstrap(

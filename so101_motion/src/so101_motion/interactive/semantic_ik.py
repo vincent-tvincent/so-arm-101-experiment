@@ -49,7 +49,10 @@ class SemanticIKConfig:
     position_tolerance_m: float = 0.0005
     semantic_tolerance_rad: float = math.radians(2.0)
     max_iterations: int = 40
-    joint_limit_margin_deg: float = 5.0
+    # Interactive jogging needs useful travel near the SO-101 wrist's narrow
+    # +/-95 degree range. Absolute URDF limits and the camera boundary remain
+    # hard gates; the generic offline planner keeps its conservative 5 degrees.
+    joint_limit_margin_deg: float = 1.0
     max_joint_travel_deg: float | None = 20.0
     wrist_roll_travel_weight: float = 1.5
 
@@ -128,6 +131,11 @@ class SemanticIKResolver:
             joint_limit_margin_deg=self.config.joint_limit_margin_deg,
             max_joint_travel_deg=self.config.max_joint_travel_deg,
             locked_joint_positions_deg=locked_joint_positions_deg,
+            # A leader can legitimately leave the follower inside the nominal
+            # generated-target margin while still remaining within the URDF
+            # mechanical limits.  Permit an interactive IK step to stay level
+            # with or move back out of that margin, never farther into it.
+            allow_joint_margin_escape_from_seed=True,
         )
 
     def latch_from_measured(
@@ -365,7 +373,11 @@ class SemanticIKResolver:
                     if best is None or score < best[0]:
                         best = (score, resolved)
                 except (IKPlanningError, ValueError) as exc:
-                    errors.append(str(exc).splitlines()[0])
+                    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+                    # The first line is often only "failed validation"; retain
+                    # the first concrete joint/range detail so the runtime
+                    # diagnostic identifies what actually blocked the jog.
+                    errors.append(" ".join(lines[:2]))
             if best is not None and level < self.config.refinement_levels:
                 width = coarse_step / (2.0 ** (level + 1))
                 center = best[1].chosen_free_angle_rad

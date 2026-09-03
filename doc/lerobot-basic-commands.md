@@ -314,6 +314,11 @@ pose read.
   --serial-port=/dev/cu.usbmodem5B610368921 \
   --robot-id=waveshare_follower \
   --calibration-dir=calibration/so_follower \
+  --leader-port=/dev/cu.usbmodem5B3D0428551 \
+  --leader-id=waveshare_leader \
+  --leader-calibration-dir=calibration/so_leader \
+  --robot-control-fps=60 \
+  --camera-fps=30 \
   --dataset-repo-id=local/so101_keyboard_task \
   --dataset-root=recordings/so101_keyboard_task \
   --dataset-fps=15 \
@@ -351,6 +356,145 @@ clears held keys, cancels the active transition, and stops setpoint advancement
 without disabling torque. **Disable torque**, Escape, a hardware fault, or
 server shutdown requests torque-off. Real replay has no keyboard shortcut and requires a prior
 simulation pass plus exact `REPLAY candidate_ID` confirmation.
+
+August 9 leader/keyboard handoff: the optional `--leader-port` path uses
+LeRobot's official `SOLeader.connect(calibrate=False)` and `get_action()` APIs.
+Press **P** (or the Controller button) to switch sources without moving,
+homing, resetting, or changing follower torque. Keyboard to leader enters a
+pickup wait: manually match the leader to the follower's measured pose before
+following resumes, so switching cannot command a step jump. Leader to keyboard
+immediately holds the current follower pose and accepts Cartesian keyboard
+input from there. Press **O** in leader mode to freeze/unfreeze only the
+gripper. Re-enabling jaw follow likewise waits until leader and follower jaw
+positions match. Camera selection/reconnection does not change either source
+or torque state.
+
+August 11 near-limit handoff fix: a reproduced leader-to-keyboard pose had
+`wrist_flex=93.8 deg` inside the former five-degree soft margin of the URDF
+`95 deg` upper limit. The old generated-target validator rejected every IK
+result from that seed, including a +Y solution that reduced wrist flex to
+`93.77 deg`, so the follower appeared stalled despite healthy actuators. An
+interactive solve may now remain level with or move inward from a soft-margin
+seed, but it may not move farther toward either mechanical limit. The
+interactive soft margin is now one degree; generic offline trajectory planning
+retains its conservative five-degree default. Absolute URDF limits, the
+wrist-camera segment boundary, speed/acceleration limiter, and wrist-roll
+preservation remain enforced. Each leader-to-keyboard switch is logged as
+`control_source_handoff`; rejected held motion is logged as
+`interactive_motion_diagnostic` with the concrete joint/range detail.
+
+August 11 pose-alignment display: the center **Pose alignment** panel renders a
+lightweight FK skeleton from the same LeRobot `RobotKinematics` model used by
+the controller. Mint is the measured follower; amber is the live leader. In
+leader mode they are overlaid and a leader-to-follower arrow is drawn for each
+of the five arm joints plus the gripper jaw. The largest gated mismatch is
+highlighted and reported with a direct correction such as
+`Move leader Elbow -12.0°`. In keyboard mode
+the leader drawing is attached to the follower so the panel does not imply a
+stale leader target. Large filled spheres mark the six actuated joints;
+existing helper frames and jaw endpoints use smaller, low-opacity outlined
+markers so they remain visible without looking like additional servos. The
+gripper now has two distinct FK-derived branches: its fixed jaw ends at the
+URDF `gripper_frame_link`, while the moving jaw starts at the real revolute
+hinge and reflects the normalized jaw position. This restores the fixed finger
+without reviving the earlier incorrect mirrored/helper line.
+Drag the panel to rotate its virtual viewpoint, use the wheel/trackpad to zoom,
+and double-click or press **Reset view** to restore the default. These view
+controls never move either arm or change a physical camera.
+
+The default leader pickup window is now `±15°` for arm joints and `±20`
+normalized units for the jaw. Arm and jaw pickup are independent: once all
+five arm joints are aligned, they can follow even while jaw opening remains
+frozen and waits for its own match. Override either window with
+`--leader-pickup-tolerance-deg` and
+`--leader-gripper-pickup-tolerance-units` when a particular calibration needs
+a different window.
+
+The upper-right corner of the 3D alignment view provides **Move follower to
+leader** beside a full-size **Reset view** button.
+This one-click action latches the current leader sample, checks every URDF
+joint limit and the wrist-camera segment boundary, and executes the same
+bounded minimum-jerk transition machinery used by Home/Fold. It does not skip
+preflight and does not continuously chase a moving leader during the
+transition. In leader-control mode, Space invokes this same sampled-pose
+transition; in keyboard-control mode, Space remains Partial Home.
+
+August 11 dashboard layout: the actuator telemetry card is named **Status**
+and contains no command buttons. Its header continuously reports both torque
+state and whether the follower is under keyboard or leader control. Torque,
+keyboard/leader source, gripper clutch, Position only, partial Home, full Home,
+and Fold are grouped in one thin **Robot actions** bar immediately below
+the two camera panels and above Status/Pose/Control. Camera Apply controls, VLA replay, control-lease
+acquisition, move-to-leader, and 3D view reset remain with their respective panels because they
+do not actuate the arm in the same way.
+The Robot actions bar presents speed as a labeled five-step slider. The Control
+grid retains a non-interactive speed status card and the `1`–`5`/Shift keyboard
+hint, but does not duplicate the slider. Both displays use the same
+profile-selection state; level 3 remains the startup default, and holding left
+Shift temporarily selects level 5 without changing the slider's stored
+selection.
+The five numeric labels use a fixed five-column scale with a tick directly
+above each number; endpoint labels are inset to the range thumb centers rather
+than stretched beyond the visible track.
+The remaining bar space contains compact press-and-hold negative/positive pairs
+for X, Y, Z, elevation, wrist roll, and jaw opening. These controls emit the
+same sequenced key-down/key-up messages as their displayed keyboard bindings;
+release, pointer cancellation, focus loss, or the normal input-freshness gate
+stops the jog. Unusable pairs are disabled from live state, including all jogs
+in leader mode and orientation jogs while independent orientation control is
+off.
+
+August 11 live lag observation: an eight-second read-only observer measured
+159 physical snapshots with 50.7 ms median, 54.6 ms p95, and 72.2 ms maximum
+spacing. That exposed a 20 Hz default plus an avoidable scheduling coupling:
+leader reads, follower reads/writes, camera snapshots, telemetry, and browser
+publication all shared one control tick. The runtime now polls the official
+leader serial API in an independent background owner requested at 260 Hz (to
+retain at least 240 Hz after normal host scheduling overhead), runs follower
+observation/command at 60 Hz by default, samples cached camera frames at 30 Hz,
+collects servo telemetry asynchronously, and publishes the browser snapshot in
+a separate 30 Hz task. The physical motion loop has its own thread and samples
+keyboard intents as well as leader input; both sources therefore use the same
+serialized follower dispatch path without sharing browser snapshot/JPEG
+workers. Every five seconds the terminal reports measured values
+as `control_rates follower_hz=... leader_hz=...`; these achieved rates are the
+evidence to use, rather than the configured targets alone. Override them with
+`--robot-control-fps` (`--control-rate` is an alias), `--camera-fps`, and
+`--leader-poll-rate` (the latter rejects values below 240).
+The follower loop is deliberately not advertised as 240 Hz: its synchronous
+position-read plus command-write share the 1 Mbps servo bus and require a live
+timing measurement before increasing that bus load.
+
+The robot and camera FPS arguments are best-effort targets, not required
+achieved rates. A request such as `--robot-control-fps=1000` is valid even if
+serial round trips sustain only about 300 Hz. `--camera-fps` controls the
+camera-device capture request, cached-frame sampling cadence, and browser
+delivery target; unsupported hardware rates may negotiate lower. The verified
+wrist-camera 1920x1080 mode retains its protective 25 FPS cap. Terminal
+`control_rates ...` and `camera_rate ...` lines report measured loop and
+publication rates every five seconds.
+
+Live leader-only verification on August 11 used the documented
+`/dev/cu.usbmodem5B3D0428551` leader port for five seconds with no follower,
+camera, torque, or motion connection. The 260 Hz requested sampler measured
+259.96 Hz over its latest 512 samples with a 0.27 ms final sample age and no
+read error. This confirms the independent leader input path exceeds 240 Hz on
+this host; the terminal's periodic rate line remains the check during a full
+teleoperation session.
+
+The same observation had shown repeated wrist-camera AVFoundation reopen
+cycles. Their retry delay backs off exponentially from 0.5 s to 8 s until a
+valid frame resets it, reducing avoidable capture-thread load without changing
+torque. Camera selection/recovery and browser throughput no longer set the
+leader polling cadence.
+
+For an actuator classified as `STALLED` or `OVERLOADED`, live control purges
+the unreachable command and writes the measured follower pose as the new hold
+target. Torque remains enabled and the named actuator card stays in its alarm
+state. In leader mode, resumption requires manual leader pickup at that held
+pose; a gripper stall also freezes the gripper clutch. Confirmed offline,
+servo-register, thermal, or voltage faults still request torque-off because a
+position hold cannot safely recover loss of reliable actuator control.
 
 August 4 camera/control fault fix: official LeRobot `SOFollower.get_observation()`
 reads motor state and all cameras as one operation, so a dead OpenCV background
@@ -501,9 +645,10 @@ speed and 300°/s² acceleration bound: all other arm
 joints and the jaw are held at their transition-start values, existing
 orientation locks must be released, the wrist-camera segment gate still runs,
 and an out-of-URDF target is rejected rather than wrapped or accumulated.
-Space is Partial Home (base/shoulder/elbow/wrist-flex only); `N` is full Home;
-`M` remains separate Fold. Enter and the Controller-panel toggle explicitly
-enable or disable torque.
+Space is Partial Home (base/shoulder/elbow/wrist-flex only) in keyboard mode and
+Move follower to sampled leader pose in leader mode; `N` is full Home; `M`
+remains separate Fold. Enter and the Controller-panel toggle explicitly enable
+or disable torque.
 
 Verified August 5, 2026 on the connected follower: Home moved the measured
 elbow from about `95 deg` to `68 deg` for the `65 deg` target, released the

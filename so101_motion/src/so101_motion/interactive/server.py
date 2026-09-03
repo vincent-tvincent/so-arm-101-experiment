@@ -18,6 +18,7 @@ from ..models import ARM_JOINT_NAMES, MotionLimits
 from ..safety import WristCameraSafetyBoundary
 from .controller import InteractiveController, InteractiveSafetyError
 from .input_router import BrowserInputRouter, InputRouterConfig
+from .leader_control import arm_pose_skeleton
 from .models import DiscreteEvent, ReasonCode
 from .motion_lease import MotionLease
 from .mujoco_session import PersistentMuJoCoSession
@@ -574,6 +575,7 @@ class SimulationRuntime:
         with self._state_lock:
             measured = self.session.observe_joint_positions()
             target = self.controller.accepted_target
+            skeleton = arm_pose_skeleton(self.planner, measured)
             with self._input_lock:
                 input_fresh = self.router.input_is_fresh()
                 profile = self.router.active_profile.value
@@ -583,6 +585,23 @@ class SimulationRuntime:
                 "type": "session_snapshot",
                 "backend": "simulation",
                 "armed": self._armed,
+                "control_source": "keyboard",
+                "leader_available": False,
+                "leader_pickup_required": False,
+                "gripper_clutch_frozen": False,
+                "gripper_pickup_required": False,
+                "pose_alignment": {
+                    "status": "keyboard_attached",
+                    "follower": skeleton,
+                    "leader": skeleton,
+                    "worst_joint": None,
+                    "worst_joint_display": None,
+                    "worst_error": None,
+                    "leader_correction": None,
+                    "errors": {},
+                    "arm_tolerance_deg": 15.0,
+                    "gripper_tolerance_units": 20.0,
+                },
                 "control_client_connected": self._control_client_id is not None,
                 "input_fresh": input_fresh,
                 "profile": profile,
