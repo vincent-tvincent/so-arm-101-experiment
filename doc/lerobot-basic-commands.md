@@ -1399,6 +1399,19 @@ verified automatic-exposure setting that delivers 30 unique FPS; use the
 manual profile, add substantially more diffuse light and remeasure, or replace
 the camera/firmware when both automatic exposure and 30 FPS are mandatory.
 
+After the scene was changed to use a bright, concentrated task light, the
+operator requested manual exposure again. The former low-light `1500/100`
+exposure/gain profile still delivered 30 FPS but clipped `53.92%` of the center
+region. Successive bright-scene trials at `1250/50`, `1000/25`, and `750/0`
+also clipped `34.29%`, `23.64%`, and `6.21%` of the center, respectively. The
+current selected manual profile is raw exposure `500`, gain `0`, dynamic frame
+rate `0`, with the existing backlight/color/white-balance/focus controls left
+unchanged. It delivered `149` frames in `5.00 s` at 640x480 MJPEG. The frame
+had mean grayscale `39.53`, center mean `75.75`, `54.44%` below 16, `0.62%`
+above 245, and `2.47%` center highlight clipping. This preserves the lit task
+objects and 30 FPS but leaves the background dark; use diffuse lighting or
+return to automatic exposure when full-scene visibility matters more.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.

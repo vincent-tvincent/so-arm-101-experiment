@@ -145,6 +145,12 @@ the Mac's 16 GB unified-memory limit.
   about 17 FPS but produced the better-balanced image: mean grayscale `104.07`,
   `1.76%` below 16, and no pixels above 245. Treat the manual low-light result
   above as an available high-rate profile, not the current setting.
+- After a concentrated task light was added, the current global-camera setting
+  changed again to manual exposure `500`, gain `0`, and dynamic frame rate `0`.
+  It delivered `149` frames in `5.00 s` at 640x480. The lit task objects are
+  visible with `2.47%` center highlight clipping, but the background is dark.
+  Do not reuse the old `1500/100` low-light profile under this lamp; it clipped
+  `53.92%` of the center region.
 
 The `blue-lobster` user is now a member of `dialout`; a fresh SSH login verified
 read/write access to the stable follower serial path. Do not weaken

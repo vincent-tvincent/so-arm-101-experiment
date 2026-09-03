@@ -123,6 +123,13 @@ is the current active state. It produced the better-balanced 640x480 image
 the global stream to about 17 FPS. The wrist camera remains automatic and was
 last verified at 30 FPS at 640x480.
 
+After a concentrated task light was added, the current global-camera setting
+was changed back to manual exposure for 30 FPS. The selected bright-scene
+profile is raw exposure `500`, gain `0`, and dynamic frame rate `0`; it
+delivered `149` frames in `5.00 s` at 640x480. The lit task objects remain
+visible, but the background is dark. The older low-light `1500/100` profile is
+not suitable under this lamp because it severely clips the task-area center.
+
 ## Authentication
 
 Use separate random token files for leader transport and UI login. Each must
