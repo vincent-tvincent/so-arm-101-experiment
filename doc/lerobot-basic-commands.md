@@ -1389,6 +1389,16 @@ profile is the current live state and provides the better-balanced image; use
 the manual low-light profile above only when near-30-FPS capture is more
 important than shadow detail.
 
+The Linux `exposure_dynamic_framerate=0` constant-rate request was then tested
+while retaining automatic exposure and gain `0`. The camera accepted and read
+back the control, but still delivered `86` frames in `5.00 s` (about 17 FPS) at
+640x480 MJPEG. The test frame had mean grayscale `107.03`, `6.02%` below 16,
+and no pixels above 245, so it also crushed more shadows than the dynamic-auto
+profile. Dynamic frame rate `1` was restored. On this firmware there is no
+verified automatic-exposure setting that delivers 30 unique FPS; use the
+manual profile, add substantially more diffuse light and remeasure, or replace
+the camera/firmware when both automatic exposure and 30 FPS are mandatory.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.
