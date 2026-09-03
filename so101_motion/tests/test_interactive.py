@@ -64,6 +64,12 @@ ARM_ZERO = {name: 0.0 for name in ARM_JOINT_NAMES}
 
 
 class InstalledLeRobotCompatibilityTests(unittest.TestCase):
+    def test_feetech_extra_runtime_is_importable(self) -> None:
+        import scservo_sdk  # noqa: F401
+        from lerobot.motors.feetech import FeetechMotorsBus
+
+        self.assertEqual(FeetechMotorsBus.__name__, "FeetechMotorsBus")
+
     def test_motor_retry_wrapper_covers_group_reads(self) -> None:
         calls = []
 
@@ -1743,6 +1749,7 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertIn('id="pose-reset"', pose_controls)
             self.assertIn('<h2>Status</h2>', page.text)
             self.assertIn('id="status-control-source"', page.text)
+            self.assertIn('id="remote-leader-status"', page.text)
             self.assertLess(page.text.index('id="robot-action-bar"'), page.text.index('class="status-grid"'))
             self.assertLess(page.text.index('id="robot-action-bar"'), page.text.index('class="panel workflow-panel"'))
             status_start = page.text.index('<article class="panel state-panel">')
@@ -1754,8 +1761,13 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertNotIn("Focused keyboard control", page.text)
             self.assertIn("keyboard / leader", page.text)
             self.assertIn('"KeyO", "KeyP"', app_js)
-            self.assertIn('type: "toggle_control_source"', app_js)
-            self.assertIn('type: "toggle_gripper_clutch"', app_js)
+            self.assertIn('sequenced("toggle_control_source")', app_js)
+            self.assertIn("control_challenge: controlChallenge", app_js)
+            self.assertIn('role = "observer"', app_js)
+            self.assertIn("controlChallenge = null", app_js)
+            self.assertIn("reload the dashboard", app_js)
+            self.assertIn('state.leader_polling?.transport === "udp-hmac-v1"', app_js)
+            self.assertIn('sequenced("toggle_gripper_clutch")', app_js)
             self.assertIn('id="control-roll-card"', page.text)
             self.assertIn('id="keyboard-control-panel"', page.text)
             control_start = page.text.index('id="keyboard-control-panel"')
@@ -1785,7 +1797,7 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertIn('sequenced("heartbeat", { focus: visible, visible })', app_js)
             self.assertNotIn("document.hasFocus()", app_js)
             self.assertIn('{ capture: true }', app_js)
-            self.assertIn('type: "request_transition"', app_js)
+            self.assertIn('sequenced("request_transition"', app_js)
             self.assertIn('oneClickTransition, confirmed: true', app_js)
             self.assertNotIn("MOVE WRIST ROLL", app_js)
             self.assertNotIn('id="control-deadman"', page.text)
@@ -1805,7 +1817,7 @@ class InteractiveServerTests(unittest.TestCase):
             self.assertIn('" V"', app_js)
             self.assertIn('message.type === "protocol_error"', app_js)
             self.assertIn('!state.input_fresh', app_js)
-            self.assertIn('type: "reconfigure_camera"', app_js)
+            self.assertIn('sequenced("reconfigure_camera"', app_js)
             self.assertIn('id="global-camera-controls"', page.text)
             self.assertIn('id="wrist-camera-controls"', page.text)
             self.assertNotIn("Named actuator status", page.text)

@@ -1,5 +1,10 @@
 # SO101 Motion
 
+For the current Mac-leader/Linux-follower deployment, see
+[`doc/split-host-remote-control.md`](../doc/split-host-remote-control.md). The
+remote transport carries authenticated latest leader state only. Linux retains
+exclusive ownership of IK, safety, torque, cameras, recording, and dispatch.
+
 `so101_motion` is an installable, backend-neutral motion-planning package for
 the Waveshare SO-101. It accepts one XYZ target or an ordered series of XYZ
 targets, returns a complete timestamped `MotionPlan`, and lets the same plan be

@@ -1,5 +1,19 @@
 # SO-ARM-101 Hardware Detection
 
+## Current split-host topology (September 3, 2026)
+
+The Mac owns only the leader. Linux host
+`blue-lobster-ms-7c77.tail521c60.ts.net` (`100.110.26.36`) owns the follower,
+cameras, runtime, dashboard, and datasets. Its stable identities are:
+
+- follower: `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B61036892-if00`;
+- global: `/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam-5648-5MP-S-HDR_SN0001-video-index0`;
+- wrist: `/dev/v4l/by-id/usb-CN02KX4NLG0004ABK00_USB_Camera_CN02KX4NLG0004ABK00-video-index0`.
+
+The index1 nodes are secondary V4L interfaces, not capture identities. See
+`doc/split-host-remote-control.md`. Historical macOS follower/camera notes
+below remain diagnostic history but no longer describe active ownership.
+
 The initial arm/global-camera mapping was verified on July 12, 2026. The wrist
 camera identity was verified on July 27, 2026.
 

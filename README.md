@@ -2,7 +2,8 @@
 
 This repository is the local control, experimentation, and documentation
 workspace for a Waveshare SO-ARM101 leader/follower setup using Hugging Face
-LeRobot on Apple Silicon macOS.
+LeRobot. The current deployment splits the Mac-hosted leader from a
+Linux-hosted follower, cameras, dashboard, and dataset runtime over Tailscale.
 
 The project covers:
 
@@ -30,6 +31,8 @@ Read the project documentation before running hardware commands:
 - [`doc/lerobot-basic-commands.md`](doc/lerobot-basic-commands.md) is the main
   command reference for environment setup, motor IDs, calibration,
   teleoperation, cameras, recording, replay, and dataset visualization.
+- [`doc/split-host-remote-control.md`](doc/split-host-remote-control.md) is the
+  authenticated Mac-leader/Linux-follower deployment and preflight guide.
 - [`AGENTS.md`](AGENTS.md) defines the working and documentation expectations
   for coding agents in this repository.
 
@@ -45,9 +48,11 @@ detect ports
 -> train and evaluate a policy
 ```
 
-## Local setup
+## Mac leader setup
 
-The workspace uses the local `.venv` Python environment:
+The Mac leader workspace uses the local `.venv` Python environment. For the
+Linux follower environment and current two-host launch, use
+[`doc/split-host-remote-control.md`](doc/split-host-remote-control.md).
 
 ```bash
 cd "/Users/vincentpu/Library/CloudStorage/OneDrive-个人/so-arm"
@@ -64,12 +69,12 @@ require the full command extras documented in
 
 The documented setup includes:
 
-| Device | Last verified local identity |
-| --- | --- |
-| SO-ARM101 leader | `/dev/cu.usbmodem5B3D0428551` |
-| SO-ARM101 follower | `/dev/cu.usbmodem5B610368921` |
-| Global camera | `Arducam-5648-5MP-S-HDR`, USB serial `SN0001` |
-| Wrist camera | `USB Camera`, USB serial `CN02KX4NLG0004ABK00`, USB `1e45:0209` |
+| Device | Active host | Last verified stable identity |
+| --- | --- | --- |
+| SO-ARM101 leader | Mac | USB serial `5B3D042855`; current `/dev/cu.usbmodem5B3D0428551` |
+| SO-ARM101 follower | Linux | `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B61036892-if00` |
+| Global camera | Linux | `Arducam-5648-5MP-S-HDR`, USB serial `SN0001` |
+| Wrist camera | Linux | `USB Camera`, USB serial `CN02KX4NLG0004ABK00`, USB `1e45:0209` |
 
 Serial device paths and camera indices can change after reconnecting hardware.
 Re-detect them before setup, calibration, recording, or motion when the live
@@ -77,9 +82,9 @@ state is uncertain.
 
 ## Quick-run cookbook
 
-The commands below cover the runnable workflows currently checked into or
-documented by this project. Start every terminal session from the workspace
-root:
+The commands below preserve the earlier one-host bring-up workflow. They are
+useful for diagnostics, but the active split-host deployment uses the separate
+guide linked above. Start Mac-side commands from the workspace root:
 
 ```bash
 cd "/Users/vincentpu/Library/CloudStorage/OneDrive-个人/so-arm"

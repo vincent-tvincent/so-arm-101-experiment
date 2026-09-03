@@ -3,12 +3,15 @@
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import math
 import secrets
 import threading
 import time
+from collections import OrderedDict
+from urllib.parse import parse_qs, urlparse
 from dataclasses import replace
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping
@@ -38,6 +41,9 @@ from .artifacts import PresetArtifact, load_artifact
 
 
 LOGGER = logging.getLogger(__name__)
+MAX_UI_CLIENTS = 8
+MAX_WEBSOCKET_MESSAGE_BYTES = 16_384
+MAX_AUTH_BODY_BYTES = 4_096
 
 
 START_POSE = {
@@ -706,10 +712,19 @@ class SimulationRuntime:
         self.session.close()
 
 
-def create_app(runtime, *, port: int):
+def create_app(
+    runtime,
+    *,
+    port: int,
+    allowed_origins: tuple[str, ...] | None = None,
+    auth_token: bytes | None = None,
+    clock_ns: Callable[[], int] = time.monotonic_ns,
+    ui_session_ttl_s: float = 8 * 60 * 60,
+    control_challenge_ttl_s: float = 1.0,
+):
     try:
-        from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-        from fastapi.responses import FileResponse, Response
+        from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+        from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
     except ImportError as exc:
         raise RuntimeError(
             "Interactive UI dependencies are not installed. Run: "
@@ -718,12 +733,118 @@ def create_app(runtime, *, port: int):
 
     web_dir = Path(__file__).with_name("web")
     clients: dict[str, object] = {}
+    client_security: dict[str, dict[str, object]] = {}
+    pending_clients = 0
+    client_capacity_lock = asyncio.Lock()
     loop_task = None
     control_transfer_lock = asyncio.Lock()
 
+    async def reserve_client_slot() -> bool:
+        nonlocal pending_clients
+        async with client_capacity_lock:
+            if len(clients) + pending_clients >= MAX_UI_CLIENTS:
+                return False
+            pending_clients += 1
+            return True
+
+    async def release_pending_slot() -> None:
+        nonlocal pending_clients
+        async with client_capacity_lock:
+            pending_clients = max(0, pending_clients - 1)
+    if auth_token is not None and len(auth_token) < 16:
+        raise ValueError("UI authentication token must contain at least 16 bytes")
+    if not math.isfinite(ui_session_ttl_s) or not 1.0 <= ui_session_ttl_s <= 24 * 60 * 60:
+        raise ValueError("UI session TTL must be finite and within [1, 86400] seconds")
+    if not math.isfinite(control_challenge_ttl_s) or not 0.25 <= control_challenge_ttl_s <= 2.0:
+        raise ValueError("control challenge TTL must be finite and within [0.25, 2] seconds")
+    configured_origins = set(
+        allowed_origins
+        or (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+    )
+    for origin in configured_origins:
+        parsed = urlparse(origin)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.path != ""
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError(f"UI allowed origin must be an exact HTTP(S) origin: {origin!r}")
+        if parsed.hostname in {"0.0.0.0", "::", "*"}:
+            raise ValueError(f"UI allowed origin cannot use a wildcard host: {origin!r}")
+    cookie_name = "so101_ui_session"
+    ui_sessions: OrderedDict[str, int] = OrderedDict()
+    max_ui_sessions = 16
+
+    def request_authenticated(request) -> bool:
+        if auth_token is None:
+            return True
+        cookie = request.cookies.get(cookie_name, "")
+        expiry = ui_sessions.get(cookie)
+        if expiry is None or clock_ns() > expiry:
+            ui_sessions.pop(cookie, None)
+            return False
+        return True
+
+    def require_http_auth(request) -> None:
+        if not request_authenticated(request):
+            raise HTTPException(status_code=401, detail="dashboard authentication required")
+
+    def issue_control_challenge(client_id: str) -> str | None:
+        if auth_token is None:
+            return None
+        security = client_security[client_id]
+        session_expiry = security.get("session_expiry")
+        if session_expiry is not None and clock_ns() > session_expiry:
+            raise PermissionError("dashboard session expired")
+        now_ns = clock_ns()
+        challenges = security["challenges"]
+        for nonce, expiry in tuple(challenges.items()):
+            if now_ns > expiry:
+                challenges.pop(nonce, None)
+        nonce = secrets.token_urlsafe(24)
+        challenges[nonce] = now_ns + int(control_challenge_ttl_s * 1e9)
+        while len(challenges) > 64:
+            challenges.popitem(last=False)
+        return nonce
+
+    def challenge_payload(client_id: str) -> dict[str, object]:
+        nonce = issue_control_challenge(client_id)
+        return {} if nonce is None else {
+            "control_challenge": nonce,
+            "control_challenge_ttl_ms": int(control_challenge_ttl_s * 1000),
+        }
+
+    def validate_control_envelope(client_id: str, message: Mapping[str, object]) -> None:
+        if auth_token is None:
+            return
+        security = client_security[client_id]
+        session_expiry = security.get("session_expiry")
+        if session_expiry is not None and clock_ns() > session_expiry:
+            raise PermissionError("dashboard session expired")
+        sequence = message.get("sequence")
+        challenge = message.get("control_challenge")
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or not 0 <= sequence < 2**63
+        ):
+            raise PermissionError("control sequence is missing or invalid")
+        if not isinstance(challenge, str) or not 1 <= len(challenge) <= 128:
+            raise PermissionError("control challenge is missing")
+        expiry = security["challenges"].get(challenge)
+        if expiry is None or clock_ns() > expiry:
+            raise PermissionError("control challenge expired or was not issued")
+        if sequence <= security["last_sequence"]:
+            raise PermissionError("control message was replayed or reordered")
+        security["last_sequence"] = sequence
+
     async def publish(snapshot: dict[str, object]) -> None:
         try:
-            payload = json.dumps(
+            json.dumps(
                 snapshot,
                 allow_nan=False,
                 separators=(",", ":"),
@@ -736,6 +857,9 @@ def create_app(runtime, *, port: int):
         stale: list[str] = []
         for client_id, socket in tuple(clients.items()):
             try:
+                outgoing = dict(snapshot)
+                outgoing.update(challenge_payload(client_id))
+                payload = json.dumps(outgoing, allow_nan=False, separators=(",", ":"))
                 await socket.send_text(payload)
             except Exception as exc:
                 LOGGER.info(
@@ -745,7 +869,13 @@ def create_app(runtime, *, port: int):
                 )
                 stale.append(client_id)
         for client_id in stale:
-            clients.pop(client_id, None)
+            socket = clients.get(client_id)
+            if socket is not None:
+                with contextlib.suppress(Exception):
+                    await socket.close(code=1008)
+            async with client_capacity_lock:
+                clients.pop(client_id, None)
+                client_security.pop(client_id, None)
             runtime.release_client(client_id)
 
     @contextlib.asynccontextmanager
@@ -769,14 +899,68 @@ def create_app(runtime, *, port: int):
     )
 
     @app.get("/")
-    async def index():
+    async def index(request: Request):
+        if not request_authenticated(request):
+            return HTMLResponse(
+                """<!doctype html><meta charset=utf-8><title>SO-101 login</title>
+                <form method=post action=/auth style='max-width:28rem;margin:10vh auto;font:18px sans-serif'>
+                <h1>SO-101 dashboard</h1><label>Access token <input name=token type=password required autofocus></label>
+                <button type=submit>Authenticate</button></form>""",
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
         return FileResponse(
             web_dir / "index.html",
             headers={"Cache-Control": "no-store, max-age=0"},
         )
 
+    @app.post("/auth")
+    async def authenticate(request: Request):
+        if auth_token is None:
+            return RedirectResponse("/", status_code=303)
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > MAX_AUTH_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="authentication request is too large")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="invalid Content-Length") from exc
+        body = bytearray()
+        try:
+            async with asyncio.timeout(2.0):
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > MAX_AUTH_BODY_BYTES:
+                        raise HTTPException(status_code=413, detail="authentication request is too large")
+                    body.extend(chunk)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=408, detail="authentication request timed out") from exc
+        if len(body) > MAX_AUTH_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="authentication request is too large")
+        try:
+            values = parse_qs(body.decode("utf-8", errors="strict"))
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="invalid authentication encoding") from exc
+        supplied = values.get("token", [""])[0].encode("utf-8")
+        if not hmac.compare_digest(supplied, auth_token):
+            raise HTTPException(status_code=403, detail="invalid dashboard token")
+        session_cookie = secrets.token_urlsafe(32)
+        ui_sessions[session_cookie] = clock_ns() + int(ui_session_ttl_s * 1e9)
+        while len(ui_sessions) > max_ui_sessions:
+            ui_sessions.popitem(last=False)
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie(
+            cookie_name,
+            session_cookie,
+            httponly=True,
+            samesite="strict",
+            secure=False,
+            max_age=int(ui_session_ttl_s),
+        )
+        return response
+
     @app.get("/app.js")
-    async def javascript():
+    async def javascript(request: Request):
+        require_http_auth(request)
         return FileResponse(
             web_dir / "app.js",
             media_type="text/javascript",
@@ -784,7 +968,8 @@ def create_app(runtime, *, port: int):
         )
 
     @app.get("/styles.css")
-    async def styles():
+    async def styles(request: Request):
+        require_http_auth(request)
         return FileResponse(
             web_dir / "styles.css",
             media_type="text/css",
@@ -792,7 +977,8 @@ def create_app(runtime, *, port: int):
         )
 
     @app.get("/sim-frame.jpg")
-    async def sim_frame():
+    async def sim_frame(request: Request):
+        require_http_auth(request)
         try:
             payload = await asyncio.to_thread(runtime.render_jpeg)
         except (KeyError, ValueError):
@@ -807,7 +993,8 @@ def create_app(runtime, *, port: int):
         )
 
     @app.get("/camera-frame/{role}.jpg")
-    async def camera_frame(role: str, source: str | None = None):
+    async def camera_frame(request: Request, role: str, source: str | None = None):
+        require_http_auth(request)
         if role not in {"global", "wrist"}:
             raise HTTPException(status_code=404, detail="unknown camera role")
         try:
@@ -835,30 +1022,110 @@ def create_app(runtime, *, port: int):
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket):
+        nonlocal pending_clients
         origin = websocket.headers.get("origin", "")
-        allowed_origins = {
-            f"http://127.0.0.1:{port}",
-            f"http://localhost:{port}",
-        }
-        if origin not in allowed_origins:
+        if origin not in configured_origins:
             LOGGER.warning(
                 "Rejected non-loopback WebSocket origin: origin=%r",
                 origin,
             )
             await websocket.close(code=1008)
             return
-        await websocket.accept()
+        if not await reserve_client_slot():
+            LOGGER.warning("Rejected WebSocket because the bounded client limit was reached")
+            await websocket.close(code=1013)
+            return
+        slot_reserved = True
+        websocket_session_expiry = None
+        if auth_token is not None:
+            cookie = websocket.cookies.get(cookie_name, "")
+            expiry = ui_sessions.get(cookie)
+            if expiry is None or clock_ns() > expiry:
+                ui_sessions.pop(cookie, None)
+                LOGGER.warning("Rejected unauthenticated control WebSocket")
+                await release_pending_slot()
+                slot_reserved = False
+                await websocket.close(code=1008)
+                return
+            websocket_session_expiry = expiry
+        try:
+            await websocket.accept()
+        except BaseException:
+            if slot_reserved:
+                await release_pending_slot()
+            raise
         client_id = secrets.token_hex(8)
-        role = runtime.register_client(client_id)
-        clients[client_id] = websocket
+        try:
+            client_security[client_id] = {
+                "challenges": OrderedDict(),
+                "last_sequence": -1,
+                "session_expiry": websocket_session_expiry,
+            }
+            role = runtime.register_client(client_id)
+            async with client_capacity_lock:
+                pending_clients -= 1
+                slot_reserved = False
+                clients[client_id] = websocket
+        except BaseException:
+            client_security.pop(client_id, None)
+            if slot_reserved:
+                await release_pending_slot()
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1011)
+            raise
         LOGGER.info("control_client_connected client=%s role=%s", client_id, role)
-        await websocket.send_json({"type": "client_role", "role": role})
+        try:
+            await websocket.send_json(
+                {"type": "client_role", "role": role, **challenge_payload(client_id)}
+            )
+        except BaseException:
+            async with client_capacity_lock:
+                clients.pop(client_id, None)
+                client_security.pop(client_id, None)
+            runtime.release_client(client_id)
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1011)
+            raise
         try:
             while True:
                 try:
-                    message = json.loads(await websocket.receive_text())
+                    raw_message = await websocket.receive_text()
+                    if len(raw_message.encode("utf-8")) > MAX_WEBSOCKET_MESSAGE_BYTES:
+                        runtime.release_client(client_id)
+                        client_security[client_id]["challenges"].clear()
+                        await websocket.send_json(
+                            {
+                                "type": "client_role",
+                                "role": "observer",
+                                **challenge_payload(client_id),
+                            }
+                        )
+                        await websocket.send_json(
+                            {
+                                "type": "protocol_error",
+                                "message": "control message exceeds size bound",
+                            }
+                        )
+                        continue
+                    message = json.loads(raw_message)
                     if not isinstance(message, dict):
                         raise ValueError("control message must be an object")
+                    try:
+                        validate_control_envelope(client_id, message)
+                    except PermissionError as exc:
+                        runtime.release_client(client_id)
+                        client_security[client_id]["challenges"].clear()
+                        await websocket.send_json(
+                            {
+                                "type": "client_role",
+                                "role": "observer",
+                                **challenge_payload(client_id),
+                            }
+                        )
+                        await websocket.send_json(
+                            {"type": "protocol_error", "message": str(exc)}
+                        )
+                        continue
                     if message.get("type") == "take_control":
                         async with control_transfer_lock:
                             previous_id = runtime.control_client_id
@@ -878,7 +1145,11 @@ def create_app(runtime, *, port: int):
                                     assigned_role,
                                 )
                                 await websocket.send_json(
-                                    {"type": "client_role", "role": assigned_role}
+                                    {
+                                        "type": "client_role",
+                                        "role": assigned_role,
+                                        **challenge_payload(client_id),
+                                    }
                                 )
                         continue
                     if runtime.control_client_id != client_id:
@@ -887,6 +1158,16 @@ def create_app(runtime, *, port: int):
                         )
                     runtime.handle_control_message(client_id, message)
                 except (ValueError, PermissionError) as exc:
+                    if auth_token is not None:
+                        runtime.release_client(client_id)
+                        client_security[client_id]["challenges"].clear()
+                        await websocket.send_json(
+                            {
+                                "type": "client_role",
+                                "role": "observer",
+                                **challenge_payload(client_id),
+                            }
+                        )
                     await websocket.send_json(
                         {"type": "protocol_error", "message": str(exc)}
                     )
@@ -903,7 +1184,9 @@ def create_app(runtime, *, port: int):
         except WebSocketDisconnect:
             pass
         finally:
-            clients.pop(client_id, None)
+            async with client_capacity_lock:
+                clients.pop(client_id, None)
+                client_security.pop(client_id, None)
             runtime.release_client(client_id)
             LOGGER.info("control_client_disconnected client=%s", client_id)
 
@@ -981,6 +1264,7 @@ def main() -> int:
         port=args.port,
         log_level="info",
         access_log=False,
+        ws_max_size=MAX_WEBSOCKET_MESSAGE_BYTES,
     )
     return 0
 

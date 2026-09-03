@@ -3,6 +3,7 @@
   const socket = new WebSocket(`${protocol}://${window.location.host}/ws`);
   const held = new Set();
   let sequence = 0;
+  let controlChallenge = null;
   let role = "observer";
   let authenticated = false;
   let latest = null;
@@ -25,16 +26,26 @@
       socket.send(JSON.stringify(payload));
     }
   };
-  const sequenced = (type, extra = {}) => send({ type, sequence: sequence++, ...extra });
+  const sequenced = (type, extra = {}) => send({
+    type,
+    sequence: sequence++,
+    ...(controlChallenge ? { control_challenge: controlChallenge } : {}),
+    ...extra,
+  });
 
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (message.type === "client_role") {
+      if (message.control_challenge) controlChallenge = message.control_challenge;
       authenticated = true;
       role = message.role;
       el("role").textContent = role === "control" ? "Control lease" : "Observer only";
       el("take-control").hidden = role === "control";
       el("arm").disabled = true;
+      if (role !== "control") {
+        held.clear();
+        document.querySelectorAll(".jog-button.active").forEach((button) => button.classList.remove("active"));
+      }
       if (role === "control") keyboardPanel.focus({ preventScroll: true });
       return;
     }
@@ -43,15 +54,21 @@
       return;
     }
     if (message.type === "session_snapshot") {
+      if (message.control_challenge) controlChallenge = message.control_challenge;
       latest = message;
       render(message);
     }
   });
   socket.addEventListener("close", () => {
     authenticated = false;
+    role = "observer";
+    controlChallenge = null;
+    held.clear();
+    document.querySelectorAll(".jog-button.active").forEach((button) => button.classList.remove("active"));
     el("role").textContent = "Disconnected";
     el("heartbeat").textContent = "Input disconnected";
     el("heartbeat").className = "pill danger";
+    el("decision").textContent = "INPUT_DISCONNECTED: reload the dashboard and explicitly Take control again.";
   });
 
   function updateCameraSetup(state) {
@@ -342,11 +359,17 @@
       || !state.input_fresh
       || state.control_source !== "leader"
       || !state.leader_pose
+      || !state.leader_pose_fresh
+      || state.leader_resume_requires_reselect
       || Boolean(state.active_transition);
     moveToLeader.title = state.backend !== "physical"
       ? "A live physical leader pose is required"
       : state.control_source !== "leader"
         ? "Switch to leader control first"
+        : state.leader_resume_requires_reselect
+          ? "Reselect leader control and complete pickup before moving"
+        : !state.leader_pose_fresh
+          ? "Waiting for a currently fresh leader sample"
         : !state.leader_pose
           ? "Waiting for a leader pose sample"
           : state.active_transition
@@ -387,7 +410,9 @@
       : transitionActive
         ? `Wait for the ${state.active_transition} transition to finish`
       : state.leader_available
-      ? (state.leader_pickup_required ? "Leader selected; match it to the follower before pickup" : "Switch without moving or resetting the follower")
+      ? (state.leader_resume_requires_reselect
+        ? "Remote input recovered; switch to keyboard and back before pickup"
+        : state.leader_pickup_required ? "Leader selected; match it to the follower before pickup" : "Switch without moving or resetting the follower")
       : (state.leader_error || "Restart with --leader-port to enable leader control");
     const clutchButton = el("gripper-clutch");
     clutchButton.hidden = false;
@@ -427,6 +452,15 @@
     const statusControlSource = el("status-control-source");
     statusControlSource.textContent = physical ? (leaderSelected ? "Leader" : "Keyboard") : physicalSetup ? "Unavailable" : "Keyboard";
     statusControlSource.className = leaderSelected ? "leader-source" : "";
+    const remoteStatus = el("remote-leader-status");
+    const remotePolling = state.leader_polling?.transport === "udp-hmac-v1"
+      ? state.leader_polling
+      : null;
+    remoteStatus.hidden = !remotePolling;
+    if (remotePolling) {
+      const age = remotePolling.sample_age_ms == null ? "no sample" : `${Number(remotePolling.sample_age_ms).toFixed(0)} ms`;
+      remoteStatus.querySelector("b").textContent = `${age} · ${Number(remotePolling.actual_hz || 0).toFixed(1)} Hz · gaps ${remotePolling.sequence_gaps || 0} · reorder ${remotePolling.reordered || 0} · reject ${remotePolling.rejected || 0}`;
+    }
     el("heartbeat").textContent = state.input_fresh ? "Input fresh" : "Input stale";
     el("heartbeat").className = state.input_fresh ? "pill good" : "pill warn";
     const decision = state.last_decision;
@@ -577,7 +611,7 @@
   };
 
   keyboardPanel.addEventListener("pointerdown", () => {
-    if (role !== "control") send({ type: "take_control" });
+    if (role !== "control") sequenced("take_control");
     keyboardPanel.focus({ preventScroll: true });
     sendActiveHeartbeat();
   });
@@ -620,7 +654,7 @@
     if (event.repeat || !controlledCodes.includes(event.code)) return;
     if (role !== "control") {
       event.preventDefault();
-      send({ type: "take_control" });
+      sequenced("take_control");
       el("decision").textContent = "INPUT_LEASE: control requested for this tab; press the key again";
       return;
     }
@@ -645,23 +679,22 @@
           : latest.control_source === "leader"
             ? "request_leader_pose"
             : "request_home_preserve_wrist";
-        send({ type: "request_transition", event: homeEvent, confirmed: true });
+        sequenced("request_transition", { event: homeEvent, confirmed: true });
         directPresetRequest = true;
       } else if (event.code === "KeyM") {
-        send({ type: "request_transition", event: "request_fold", confirmed: true });
+        sequenced("request_transition", { event: "request_fold", confirmed: true });
         directPresetRequest = true;
       } else if (oneClickTransition) {
-        send({ type: "authorize_transition", event: oneClickTransition, confirmed: true });
+        sequenced("authorize_transition", { event: oneClickTransition, confirmed: true });
       }
     }
     if (event.code === "Enter") {
       clearKeys();
-      send({ type: latest?.armed ? "disarm" : "arm", confirmed: true });
+      sequenced(latest?.armed ? "disarm" : "arm", { confirmed: true });
       directPresetRequest = true;
     }
     if (event.code === "KeyX") {
-      send({
-        type: "marker_options",
+      sequenced("marker_options", {
         semantic_kind: el("marker-kind").value,
         exactness: el("marker-exactness").value,
       });
@@ -686,15 +719,15 @@
 
   el("arm").addEventListener("click", () => {
     clearKeys();
-    send({ type: latest?.armed ? "disarm" : "arm", confirmed: true });
+    sequenced(latest?.armed ? "disarm" : "arm", { confirmed: true });
   });
   el("control-source").addEventListener("click", () => {
     clearKeys();
-    send({ type: "toggle_control_source" });
+    sequenced("toggle_control_source");
   });
   el("gripper-clutch").addEventListener("click", () => {
     clearKeys();
-    send({ type: "toggle_gripper_clutch" });
+    sequenced("toggle_gripper_clutch");
   });
   el("toggle-position").addEventListener("click", () => {
     clearKeys();
@@ -738,23 +771,23 @@
   el("pose-reset").addEventListener("click", resetPoseView);
   el("take-control").addEventListener("click", () => {
     held.clear();
-    send({ type: "take_control" });
+    sequenced("take_control");
   });
   el("move-home").addEventListener("click", () => {
     clearKeys();
-    send({ type: "request_transition", event: "request_home", confirmed: true });
+    sequenced("request_transition", { event: "request_home", confirmed: true });
   });
   el("move-partial-home").addEventListener("click", () => {
     clearKeys();
-    send({ type: "request_transition", event: "request_home_preserve_wrist", confirmed: true });
+    sequenced("request_transition", { event: "request_home_preserve_wrist", confirmed: true });
   });
   el("move-fold").addEventListener("click", () => {
     clearKeys();
-    send({ type: "request_transition", event: "request_fold", confirmed: true });
+    sequenced("request_transition", { event: "request_fold", confirmed: true });
   });
   el("move-to-leader").addEventListener("click", () => {
     clearKeys();
-    send({ type: "request_transition", event: "request_leader_pose", confirmed: true });
+    sequenced("request_transition", { event: "request_leader_pose", confirmed: true });
   });
   function applyCamera(cameraRole) {
     const globalCameraKey = el("global-camera-select").value;
@@ -767,16 +800,14 @@
       return;
     }
     if (latest?.backend === "physical") {
-      send({
-        type: "reconfigure_camera",
+      sequenced("reconfigure_camera", {
         role: cameraRole,
         camera_key: cameraRole === "global" ? globalCameraKey : wristCameraKey,
         camera_resolution: cameraRole === "global" ? globalCameraResolution : wristCameraResolution,
       });
       return;
     }
-    send({
-      type: "connect_hardware",
+    sequenced("connect_hardware", {
       global_camera_key: globalCameraKey,
       wrist_camera_key: wristCameraKey,
       global_camera_resolution: globalCameraResolution,
@@ -802,7 +833,7 @@
     if (!candidate) return;
     const expected = `REPLAY ${candidate}`;
     const confirmation = window.prompt(`Clear the workspace and keep access to power. Type ${expected} to execute this one candidate:`) || "";
-    send({ type: "replay_physical", candidate_id: candidate, confirmation });
+    sequenced("replay_physical", { candidate_id: candidate, confirmation });
   });
 
   setInterval(() => {

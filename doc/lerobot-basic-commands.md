@@ -1,5 +1,11 @@
 # LeRobot Basic Commands for the Waveshare SO-ARM101
 
+> Current deployment note (September 3, 2026): the Mac now owns only the
+> leader, while Linux owns the follower, cameras, runtime, datasets, and UI.
+> Use `doc/split-host-remote-control.md` for the authenticated two-host launch
+> and non-motion preflight. The older one-host commands below remain useful for
+> local diagnostics but are not the active topology.
+
 This is a local quick reference for the Waveshare SO-ARM101 leader, follower,
 global Arducam, and wrist camera used with this Mac. It matches the installed
 LeRobot `0.6.0` command-line interface.

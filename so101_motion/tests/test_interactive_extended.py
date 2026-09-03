@@ -37,6 +37,7 @@ from so101_motion.interactive.models import (
     ReasonCode,
 )
 from so101_motion.interactive.observation import ObservationEnvelope, TimestampSource
+from so101_motion.interactive.online_limiter import JointChordLimiter
 from so101_motion.interactive.physical_bootstrap import PhysicalRuntimeBootstrap
 from so101_motion.interactive.physical_runtime import (
     FOLD_SHOULDER_LIFT_DEG,
@@ -546,6 +547,260 @@ class HardwareExecutorTests(unittest.TestCase):
 
 
 class PhysicalSnapshotTests(unittest.TestCase):
+    def test_remote_leader_loss_purges_and_holds_without_torque_change(self):
+        calls = []
+        measured = joint_pose()
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: (_ for _ in ()).throw(RuntimeError("remote stale")),
+            generation=1,
+            is_remote=True,
+        )
+        runtime._leader_error = None
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._leader_source_fault_latched = False
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(("acquire", owner)) or 44,
+        )
+        runtime.controller = SimpleNamespace(
+            initialize=lambda pose: calls.append(("initialize", dict(pose)))
+        )
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: calls.append("reset")
+        )
+        runtime._dispatch_deadline_ns = 0
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or dict(action)
+        runtime._last_decision = None
+
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured), 0.01, SimpleNamespace()
+        )
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured), 0.01, SimpleNamespace()
+        )
+
+        self.assertEqual(calls.count("purge"), 1)
+        dispatched = next(
+            item[1]
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "dispatch"
+        )
+        self.assertEqual(
+            dispatched,
+            {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotIn("torque_off", calls)
+        self.assertTrue(runtime._leader_pickup_required)
+        self.assertTrue(runtime._gripper_pickup_required)
+        self.assertTrue(runtime._leader_resume_requires_reselect)
+
+    def test_new_remote_epoch_holds_one_tick_and_requires_pickup(self):
+        measured = joint_pose()
+        leader = joint_pose(5.0)
+        calls = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: dict(leader), generation=2, is_remote=True
+        )
+        runtime._leader_source_generation = 1
+        runtime._leader_source_fault_latched = True
+        runtime._leader_error = "old disconnect"
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._leader_pickup_tolerance_deg = 15.0
+        runtime._leader_gripper_pickup_tolerance_units = 20.0
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(("acquire", owner)) or 45,
+        )
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: calls.append("reset")
+        )
+        runtime.controller = SimpleNamespace(
+            initialize=lambda pose: calls.append(("initialize", dict(pose)))
+        )
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or action
+        runtime._last_decision = None
+
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured), 0.01, SimpleNamespace()
+        )
+
+        self.assertEqual(calls.count("purge"), 1)
+        self.assertEqual(runtime._lease_epoch, 45)
+        self.assertIn(("initialize", measured), calls)
+        self.assertIn("reset", calls)
+        dispatched = next(
+            item[1]
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "dispatch"
+        )
+        self.assertEqual(
+            dispatched,
+            {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotEqual(
+            dispatched,
+            {f"{name}.pos": leader[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotIn("torque_off", calls)
+        self.assertTrue(runtime._leader_pickup_required)
+        self.assertTrue(runtime._gripper_pickup_required)
+        self.assertTrue(runtime._leader_resume_requires_reselect)
+        self.assertEqual(
+            runtime._last_decision["reason_code"],
+            ReasonCode.LEADER_PICKUP_REQUIRED.value,
+        )
+
+    def test_failed_remote_hold_retries_then_disarms_without_false_latch(self):
+        measured = joint_pose()
+        calls = []
+
+        def resolved(value):
+            future = concurrent.futures.Future()
+            future.set_result(value)
+            return future
+
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._state_lock = threading.RLock()
+        runtime._input_lock = threading.Lock()
+        runtime.router = SimpleNamespace(clear=lambda: calls.append("router_clear"))
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: (_ for _ in ()).throw(RuntimeError("remote stale")),
+            generation=1,
+            is_remote=True,
+        )
+        runtime._leader_error = None
+        runtime._leader_source_fault_latched = False
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._pending_leader_pose_transition = None
+        runtime._active_transition = None
+        runtime._pending_lock_event = None
+        runtime._armed = True
+        runtime._lease_epoch = 1
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(("acquire", owner)) or 52,
+            submit_torque_action=lambda enabled, priority=-10: (
+                calls.append(("torque", enabled)) or resolved(None)
+            ),
+        )
+        runtime.controller = SimpleNamespace(initialize=lambda pose: None)
+        runtime._leader_joint_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._leader_gripper_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._dispatch = lambda _action: (_ for _ in ()).throw(
+            TimeoutError("hold write failed")
+        )
+
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured), 0.01, SimpleNamespace()
+        )
+
+        self.assertFalse(runtime._armed)
+        self.assertFalse(runtime._leader_source_fault_latched)
+        self.assertEqual(calls.count(("acquire", "live_teleop")), 2)
+        self.assertIn(("torque", False), calls)
+        self.assertEqual(runtime._last_decision["reason_code"], "SOFTWARE_ABORT")
+        self.assertIn("hold could not be established", runtime._last_decision["message"])
+
+    def test_remote_gripper_jump_is_speed_and_acceleration_limited(self):
+        measured = {**joint_pose(), "gripper": 0.0}
+        leader = {**measured, "gripper": 100.0}
+        dispatched = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: leader, generation=1, is_remote=True
+        )
+        runtime._leader_source_generation = 1
+        runtime._leader_source_fault_latched = False
+        runtime._leader_resume_requires_reselect = False
+        runtime._leader_pose_fresh = True
+        runtime._leader_error = None
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._leader_pickup_tolerance_deg = 15.0
+        runtime._leader_gripper_pickup_tolerance_units = 20.0
+        runtime._leader_joint_limiter = SimpleNamespace(
+            propose=lambda current, target, dt_s: SimpleNamespace(
+                feasible=True, message="ok", joint_positions=dict(target)
+            ),
+            commit=lambda proposal: None,
+        )
+        runtime._leader_gripper_limiter = JointChordLimiter(
+            ("gripper",), max_speed=120.0, max_acceleration=240.0
+        )
+        runtime.planner = SimpleNamespace(
+            joint_limits_deg={name: (-180.0, 180.0) for name in ARM_JOINT_NAMES}
+        )
+        runtime.camera_boundary = None
+        runtime._dispatch = lambda action: dispatched.append(dict(action)) or dict(action)
+        runtime.controller = SimpleNamespace(
+            initialize=lambda pose: None, accepted_target=target()
+        )
+        runtime._record_tick = lambda intent, decision, observation: None
+        runtime._controller_event_sequence = 0
+
+        runtime._leader_tick(
+            SimpleNamespace(joint_positions=measured), 0.1, SimpleNamespace()
+        )
+
+        self.assertGreater(dispatched[-1]["gripper.pos"], 0.0)
+        self.assertLessEqual(dispatched[-1]["gripper.pos"], 2.4 + 1e-9)
+
+    def test_remote_fault_mid_leader_transition_cancels_and_holds(self):
+        measured = joint_pose()
+        calls = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._active_transition = SimpleNamespace(name="leader-pose")
+        runtime._pending_leader_pose_transition = joint_pose(10.0)
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: (_ for _ in ()).throw(RuntimeError("remote stale")),
+            generation=1,
+            is_remote=True,
+        )
+        runtime._control_source = ControlSource.LEADER
+        runtime._leader_pose = joint_pose(10.0)
+        runtime._leader_pose_fresh = True
+        runtime._leader_resume_requires_reselect = False
+        runtime._leader_source_generation = 1
+        runtime._leader_source_fault_latched = False
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(("acquire", owner)) or 53,
+        )
+        runtime.controller = SimpleNamespace(initialize=lambda pose: None)
+        runtime._leader_joint_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._leader_gripper_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or action
+
+        fresh = runtime._remote_leader_transition_is_fresh(
+            SimpleNamespace(joint_positions=measured)
+        )
+
+        self.assertFalse(fresh)
+        self.assertIsNone(runtime._active_transition)
+        self.assertIsNone(runtime._pending_leader_pose_transition)
+        self.assertEqual(calls.count("purge"), 1)
+        dispatched = next(item[1] for item in calls if isinstance(item, tuple) and item[0] == "dispatch")
+        self.assertEqual(
+            dispatched,
+            {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotIn("torque_off", calls)
+
     def test_arm_pickup_does_not_wait_for_gripper_pickup(self):
         measured = joint_pose()
         leader = {**measured, "gripper": measured["gripper"] + 40.0}
@@ -610,12 +865,18 @@ class PhysicalSnapshotTests(unittest.TestCase):
             reset=lambda: calls.append(("reset",))
         )
         runtime._last_decision = None
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append(("purge",)),
+            acquire_motion=lambda owner: 60,
+        )
+        runtime._dispatch = lambda action: calls.append(("hold", dict(action))) or dict(action)
         measured = joint_pose()
 
         runtime._toggle_control_source(measured)
         self.assertEqual(runtime._control_source, ControlSource.LEADER)
         self.assertTrue(runtime._leader_pickup_required)
-        self.assertEqual(calls, [("initialize", measured), ("reset",)])
+        self.assertIn(("hold", {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES}), calls)
 
         runtime._toggle_gripper_clutch(measured)
         self.assertTrue(runtime._gripper_clutch_frozen)
@@ -628,6 +889,73 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime._toggle_control_source(measured)
         self.assertEqual(runtime._control_source, ControlSource.KEYBOARD)
         self.assertFalse(runtime._leader_pickup_required)
+
+    def test_source_handoff_hold_failure_escalates_to_disarm(self):
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._active_transition = None
+        runtime._pending_lock_event = None
+        runtime._control_source = ControlSource.LEADER
+        runtime._leader_reader = SimpleNamespace(connected=True)
+        runtime._leader_error = None
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: None,
+            acquire_motion=lambda owner: 61,
+        )
+        runtime.controller = SimpleNamespace(initialize=lambda measured: None)
+        runtime._leader_joint_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._dispatch = lambda action: (_ for _ in ()).throw(TimeoutError("no hold"))
+        disarmed = []
+        runtime.disarm = lambda reason: disarmed.append(reason) or setattr(runtime, "_armed", False)
+
+        with self.assertRaisesRegex(RuntimeError, "hold could not"):
+            runtime._toggle_control_source(joint_pose())
+
+        self.assertFalse(runtime._armed)
+        self.assertEqual(len(disarmed), 1)
+
+    def test_failed_stall_hold_disarms_without_protective_hold_claim(self):
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._protective_hold_joints = ()
+        runtime._control_source = ControlSource.KEYBOARD
+        runtime._armed = True
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: None,
+            acquire_motion=lambda owner: 62,
+        )
+        runtime.controller = SimpleNamespace(initialize=lambda measured: None)
+        runtime._leader_joint_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._dispatch = lambda action: (_ for _ in ()).throw(TimeoutError("no hold"))
+        runtime.disarm = lambda reason: (
+            setattr(runtime, "_armed", False),
+            setattr(runtime, "_last_decision", {"reason_code": "SOFTWARE_ABORT", "message": reason}),
+        )
+
+        runtime._enter_protective_hold(
+            SimpleNamespace(joint_positions=joint_pose()),
+            [{"display_name": "Elbow", "state": "STALLED"}],
+        )
+
+        self.assertFalse(runtime._armed)
+        self.assertEqual(runtime._protective_hold_joints, ())
+        self.assertEqual(runtime._last_decision["reason_code"], "SOFTWARE_ABORT")
+
+    def test_camera_reconfigure_does_not_mask_immediate_servo_fault(self):
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._armed = True
+        runtime._camera_reconfigure_active = True
+        runtime._health = {
+            "elbow_flex": {"display_name": "Elbow", "state": "OFFLINE"}
+        }
+        calls = []
+        runtime.disarm = lambda reason: calls.append(reason) or setattr(runtime, "_armed", False)
+
+        self.assertTrue(runtime._disarm_for_immediate_health_fault())
+        self.assertFalse(runtime._armed)
+        self.assertIn("Elbow: OFFLINE", calls[0])
 
     def test_toggle_buttons_queue_the_same_p_and_o_events(self):
         queued = []
@@ -658,6 +986,14 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime._armed = True
         runtime._control_source = ControlSource.LEADER
         runtime._leader_pose = joint_pose(3.0)
+        runtime._leader_pose_fresh = True
+        runtime._leader_resume_requires_reselect = False
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: dict(runtime._leader_pose)
+        )
+        runtime._leader_source_generation = 0
+        runtime._state_lock = threading.RLock()
+        runtime._latest_observation = SimpleNamespace(joint_positions=joint_pose())
         runtime._input_lock = threading.Lock()
         runtime.router = SimpleNamespace(
             input_is_fresh=lambda: True,
@@ -680,6 +1016,76 @@ class PhysicalSnapshotTests(unittest.TestCase):
             runtime._leader_pose["shoulder_pan"],
         )
 
+    def test_stale_cached_leader_pose_cannot_start_move_to_leader(self):
+        measured = joint_pose()
+        stale = joint_pose(20.0)
+        calls = []
+        queued = []
+        runtime = object.__new__(PhysicalRuntime)
+        runtime._control_client_id = "browser"
+        runtime._armed = True
+        runtime._control_source = ControlSource.LEADER
+        runtime._leader_pose = stale
+        runtime._leader_pose_fresh = True
+        runtime._leader_resume_requires_reselect = False
+        runtime._leader_reader = SimpleNamespace(
+            read_pose=lambda: (_ for _ in ()).throw(RuntimeError("remote stale")),
+            generation=1,
+            is_remote=True,
+        )
+        runtime._leader_source_generation = 1
+        runtime._leader_source_fault_latched = False
+        runtime._leader_pickup_required = False
+        runtime._gripper_pickup_required = False
+        runtime._gripper_clutch_frozen = False
+        runtime._state_lock = threading.RLock()
+        runtime._input_lock = threading.Lock()
+        runtime._latest_observation = SimpleNamespace(joint_positions=measured)
+        runtime.router = SimpleNamespace(
+            input_is_fresh=lambda: True,
+            queue_event=lambda event: queued.append(event),
+        )
+        runtime.executor = SimpleNamespace(
+            invalidate_motion_epoch_and_purge=lambda: calls.append("purge"),
+            acquire_motion=lambda owner: calls.append(("acquire", owner)) or 51,
+        )
+        runtime.controller = SimpleNamespace(
+            initialize=lambda pose: calls.append(("initialize", dict(pose)))
+        )
+        runtime._leader_joint_limiter = SimpleNamespace(
+            reset=lambda: calls.append("reset")
+        )
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or action
+        runtime._pending_leader_pose_transition = None
+
+        with self.assertRaisesRegex(RuntimeError, "not fresh"):
+            runtime.handle_control_message(
+                "browser",
+                {
+                    "type": "request_transition",
+                    "event": "request_leader_pose",
+                    "confirmed": True,
+                },
+            )
+
+        self.assertEqual(queued, [])
+        self.assertIsNone(runtime._leader_pose)
+        self.assertIsNone(runtime._pending_leader_pose_transition)
+        dispatched = next(
+            item[1]
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "dispatch"
+        )
+        self.assertEqual(
+            dispatched,
+            {f"{name}.pos": measured[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotEqual(
+            dispatched,
+            {f"{name}.pos": stale[name] for name in ALL_JOINT_NAMES},
+        )
+        self.assertNotIn("torque_off", calls)
+
     def test_stall_hold_retargets_measured_pose_without_torque_off(self):
         calls = []
         runtime = object.__new__(PhysicalRuntime)
@@ -693,8 +1099,9 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime._leader_joint_limiter = SimpleNamespace(
             reset=lambda: calls.append("reset")
         )
-        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or {}
+        runtime._dispatch = lambda action: calls.append(("dispatch", dict(action))) or dict(action)
         runtime._protective_hold_joints = ()
+        runtime._armed = True
         runtime._control_source = ControlSource.LEADER
         runtime._leader_pickup_required = False
         runtime._gripper_clutch_frozen = False
@@ -897,6 +1304,8 @@ class PhysicalSnapshotTests(unittest.TestCase):
         json.dumps(snapshot, allow_nan=False)
 
     def test_role_local_camera_change_holds_motion_without_disabling_torque(self):
+        hold_dispatches = []
+        order = []
         def resolved(value):
             future = concurrent.futures.Future()
             future.set_result(value)
@@ -918,6 +1327,7 @@ class PhysicalSnapshotTests(unittest.TestCase):
 
             def invalidate_motion_epoch_and_purge(self):
                 self.invalidations += 1
+                order.append("purge")
 
             def acquire_motion(self, owner):
                 self.owner = owner
@@ -941,12 +1351,19 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime._latest_observation = observation
         runtime._display_cameras = {}
         runtime.controller = SimpleNamespace(initialize=lambda _pose: None)
+        runtime._leader_joint_limiter = SimpleNamespace(reset=lambda: None)
+        runtime._control_source = ControlSource.KEYBOARD
+        runtime._dispatch = lambda action: (
+            order.append("hold") or hold_dispatches.append(dict(action)) or dict(action)
+        )
         runtime.router = SimpleNamespace(clear=lambda: None)
         runtime.executor = Executor()
+        stable_path = "/dev/v4l/by-id/usb-Arducam_SN0001-video-index0"
+        stable_key = f"v4l2:{stable_path}"
         runtime.camera_catalog = (
             {"key": "opencv-0", "index": 0, "name": "old global"},
             {"key": "opencv-1", "index": 1, "name": "wrist"},
-            {"key": "opencv-2", "index": 2, "name": "new global"},
+            {"key": stable_key, "index": stable_path, "name": "new global"},
         )
         runtime.camera_resolution_options = (
             {"key": "640x480", "width": 640, "height": 480},
@@ -959,21 +1376,37 @@ class PhysicalSnapshotTests(unittest.TestCase):
         runtime.camera_assignments = {}
         runtime._last_decision = None
 
+        captured_devices = []
         with patch(
             "so101_motion.interactive.physical_runtime.make_official_camera_factory",
-            return_value=lambda: object(),
+            side_effect=lambda device, recovering=False: (
+                order.append("factory")
+                or captured_devices.append(device)
+                or (lambda: object())
+            ),
         ):
             runtime.reconfigure_camera(
                 "browser",
                 role="global",
-                source_key="opencv-2",
+                source_key=stable_key,
                 resolution_key="640x480",
             )
 
         self.assertTrue(runtime._armed)
         self.assertEqual(runtime._lease_epoch, 9)
         self.assertEqual(runtime.executor.invalidations, 1)
-        self.assertEqual(runtime.camera_selection["global"], "opencv-2")
+        self.assertEqual(runtime.camera_selection["global"], stable_key)
+        self.assertEqual(captured_devices[0].index, Path(stable_path))
+        self.assertLess(order.index("hold"), order.index("factory"))
+        self.assertEqual(
+            hold_dispatches,
+            [
+                {
+                    f"{name}.pos": observation.joint_positions[name]
+                    for name in ALL_JOINT_NAMES
+                }
+            ],
+        )
         self.assertIsNone(runtime._active_transition)
         self.assertEqual(runtime._last_decision["reason_code"], "CAMERA_RECONFIGURED")
 
@@ -1005,6 +1438,8 @@ class CameraBootstrapTests(unittest.TestCase):
         self.assertEqual(args.leader_gripper_pickup_tolerance_units, 20.0)
         self.assertEqual(args.robot_control_fps, 60.0)
         self.assertEqual(args.camera_fps, 30.0)
+        self.assertEqual(args.remote_leader_freshness_ms, 600.0)
+        self.assertEqual(args.remote_leader_challenge_ms, 500.0)
 
     def test_robot_and_camera_fps_are_best_effort_targets(self):
         args = _parser().parse_args(

@@ -150,7 +150,7 @@ def _session_preset(
 class CameraDeviceConfig:
     """One discovered camera and the capture mode LeRobot should request."""
 
-    index: int
+    index: int | Path
     display_name: str
     width: int | None = None
     height: int | None = None
@@ -158,8 +158,10 @@ class CameraDeviceConfig:
     fourcc: str | None = None
 
     def __post_init__(self) -> None:
-        if self.index < 0:
+        if isinstance(self.index, int) and self.index < 0:
             raise ValueError("camera index cannot be negative")
+        if isinstance(self.index, Path) and not str(self.index):
+            raise ValueError("camera path cannot be empty")
         if not self.display_name.strip():
             raise ValueError("camera display_name cannot be empty")
         if (self.width is None) != (self.height is None):
@@ -471,6 +473,7 @@ class PhysicalRuntime:
         urdf_path: Path,
         robot_factory,
         leader_factory=None,
+        leader_source=None,
         connection_confirmed: bool,
         camera_boundary_path: Path | None = None,
         camera_extrinsic_path: Path | None = None,
@@ -523,6 +526,8 @@ class PhysicalRuntime:
             raise ValueError("leader_pickup_tolerance_deg must be positive")
         if self._leader_gripper_pickup_tolerance_units <= 0.0:
             raise ValueError("leader_gripper_pickup_tolerance_units must be positive")
+        if leader_factory is not None and leader_source is not None:
+            raise ValueError("pass leader_factory or leader_source, not both")
         self.camera_catalog = tuple(dict(item) for item in camera_catalog)
         self.camera_selection = dict(camera_selection or {})
         self.camera_resolution_options = tuple(
@@ -576,11 +581,11 @@ class PhysicalRuntime:
         self.executor.submit_torque_action(False, priority=-10).result(timeout=2.0)
         report_progress("Reading the initial joint pose and both camera frames...")
         initial = self.executor.submit_observation(priority=0).result(timeout=5.0)
-        self._leader_reader = (
-            None
-            if leader_factory is None
-            else LeaderArmReader(leader_factory, poll_rate_hz=self.leader_poll_rate_hz)
-        )
+        self._leader_reader = leader_source
+        if self._leader_reader is None and leader_factory is not None:
+            self._leader_reader = LeaderArmReader(
+                leader_factory, poll_rate_hz=self.leader_poll_rate_hz
+            )
         self._leader_finalizer = (
             None
             if self._leader_reader is None
@@ -589,7 +594,11 @@ class PhysicalRuntime:
         self._leader_error: str | None = None
         if self._leader_reader is not None:
             try:
-                report_progress("Opening the SO-101 leader arm with official LeRobot I/O...")
+                report_progress(
+                    "Starting the authenticated remote leader receiver..."
+                    if getattr(self._leader_reader, "is_remote", False)
+                    else "Opening the SO-101 leader arm with official LeRobot I/O..."
+                )
                 self._leader_reader.connect()
             except Exception as exc:
                 self._leader_error = f"{type(exc).__name__}: {exc}"
@@ -641,6 +650,12 @@ class PhysicalRuntime:
         self.controller.initialize(initial.joint_positions)
         self._control_source = ControlSource.KEYBOARD
         self._leader_pose: dict[str, float] | None = None
+        self._leader_pose_fresh = False
+        self._leader_source_generation = int(
+            getattr(self._leader_reader, "generation", 0)
+        )
+        self._leader_source_fault_latched = False
+        self._leader_resume_requires_reselect = False
         self._pending_leader_pose_transition: dict[str, float] | None = None
         self._leader_alignment_errors: dict[str, float] = {}
         self._leader_pickup_required = False
@@ -651,6 +666,11 @@ class PhysicalRuntime:
             ARM_JOINT_NAMES,
             max_speed=120.0,
             max_acceleration=480.0,
+        )
+        self._leader_gripper_limiter = JointChordLimiter(
+            ("gripper",),
+            max_speed=120.0,
+            max_acceleration=240.0,
         )
         artifact_hashes = {
             name: artifact.artifact_sha256
@@ -827,6 +847,7 @@ class PhysicalRuntime:
         self._control_thread: threading.Thread | None = None
         self._robot_control_actual_fps = 0.0
         self._last_camera_observation_ns = initial.read_complete_monotonic_ns
+        self._camera_reconfigure_active = False
         self._camera_observation_period_ns = max(
             1, int(1e9 / self.camera_target_fps)
         )
@@ -889,6 +910,7 @@ class PhysicalRuntime:
                 if self._control_source is ControlSource.LEADER:
                     self._leader_pickup_required = True
                     self._gripper_pickup_required = not self._gripper_clutch_frozen
+                    self._reset_leader_gripper_limiter()
             except Exception as exc:
                 self.disarm(f"arm request failed: {type(exc).__name__}: {exc}")
                 raise
@@ -997,11 +1019,21 @@ class PhysicalRuntime:
                 and (
                     self._control_source is not ControlSource.LEADER
                     or self._leader_pose is None
+                    or not getattr(self, "_leader_pose_fresh", False)
+                    or getattr(self, "_leader_resume_requires_reselect", False)
                 )
             ):
                 raise RuntimeError(
-                    "select leader control and wait for a live leader pose first"
+                    "select leader control and wait for a currently fresh, reselected leader pose first"
                 )
+            leader_transition_pose = None
+            if event is DiscreteEvent.REQUEST_LEADER_POSE:
+                with self._state_lock:
+                    if self._latest_observation is None:
+                        raise RuntimeError("no measured follower pose is available")
+                    leader_transition_pose = self._fresh_leader_pose_for_transition(
+                        self._latest_observation.joint_positions
+                    )
             with self._input_lock:
                 if not self.router.input_is_fresh():
                     raise RuntimeError("focus this dashboard tab and wait for Input fresh")
@@ -1010,7 +1042,7 @@ class PhysicalRuntime:
                     time.monotonic_ns() + int(5e9),
                 )
                 if event is DiscreteEvent.REQUEST_LEADER_POSE:
-                    self._pending_leader_pose_transition = dict(self._leader_pose)
+                    self._pending_leader_pose_transition = dict(leader_transition_pose)
                 self.router.queue_event(event)
             return
         if kind == "marker_options":
@@ -1086,27 +1118,21 @@ class PhysicalRuntime:
             raise ValueError(f"unknown camera resolution {resolution_key!r}")
         source = catalog[source_key]
         resolution = resolutions[resolution_key]
-        device = CameraDeviceConfig(
-            index=int(source["index"]),
-            display_name=str(source.get("name", source_key)),
-            width=None if resolution.get("width") is None else int(resolution["width"]),
-            height=None if resolution.get("height") is None else int(resolution["height"]),
-            fps=(25 if role == "wrist" and resolution_key == "1920x1080" else 30),
-            fourcc=default_camera_fourcc(),
-        )
         # Camera selection is not a torque command. Hold the current pose and
         # purge queued motion writes, but never collapse the arm by disabling
         # torque merely because a video source is being changed.
         with self._state_lock:
-            if self._armed:
-                self.executor.invalidate_motion_epoch_and_purge()
-                self._lease_epoch = self.executor.acquire_motion("live_teleop")
             self._active_transition = None
             self._pending_lock_event = None
             if self._latest_observation is not None:
-                self.controller.initialize(self._latest_observation.joint_positions)
-        with self._input_lock:
-            self.router.clear()
+                measured = dict(self._latest_observation.joint_positions)
+                self._latch_leader_source_hold(measured)
+                if self._control_source is ControlSource.LEADER:
+                    self._leader_pickup_required = True
+                    self._gripper_pickup_required = not self._gripper_clutch_frozen
+            with self._input_lock:
+                self.router.clear()
+            self._camera_reconfigure_active = True
         torque_state = "enabled" if self._armed else "disabled"
         self._last_decision = {
             "accepted": True,
@@ -1117,6 +1143,32 @@ class PhysicalRuntime:
             ),
         }
         try:
+            raw_index = source["index"]
+            device_index = (
+                int(raw_index)
+                if isinstance(raw_index, int) or str(raw_index).isdecimal()
+                else Path(str(raw_index))
+            )
+            device = CameraDeviceConfig(
+                index=device_index,
+                display_name=str(source.get("name", source_key)),
+                width=(
+                    None
+                    if resolution.get("width") is None
+                    else int(resolution["width"])
+                ),
+                height=(
+                    None
+                    if resolution.get("height") is None
+                    else int(resolution["height"])
+                ),
+                fps=(
+                    25
+                    if role == "wrist" and resolution_key == "1920x1080"
+                    else 30
+                ),
+                fourcc=default_camera_fourcc(),
+            )
             self.executor.submit_camera_reconfiguration(
                 role,
                 make_official_camera_factory(device, recovering=role == "wrist"),
@@ -1124,6 +1176,7 @@ class PhysicalRuntime:
             ).result(timeout=8.0)
         except Exception as exc:
             with self._state_lock:
+                self._camera_reconfigure_active = False
                 self._last_decision = {
                     "accepted": False,
                     "reason_code": "CAMERA_RECONFIGURE_FAILED",
@@ -1134,6 +1187,8 @@ class PhysicalRuntime:
                     ),
                 }
             raise
+        with self._state_lock:
+            self._camera_reconfigure_active = False
         with self._state_lock:
             self.camera_selection[role] = source_key
             self.camera_resolution_selection[role] = resolution_key
@@ -1172,10 +1227,10 @@ class PhysicalRuntime:
 
         self._active_transition = None
         self._pending_lock_event = None
-        self.controller.initialize(measured)
-        self._leader_joint_limiter.reset()
+        self._latch_leader_source_hold(measured)
         if self._control_source is ControlSource.LEADER:
             self._control_source = ControlSource.KEYBOARD
+            self._leader_pose_fresh = False
             self._leader_pickup_required = False
             self._gripper_pickup_required = False
             target = self.controller.accepted_target
@@ -1204,11 +1259,17 @@ class PhysicalRuntime:
                 "reason_code": ReasonCode.LEADER_UNAVAILABLE.value,
                 "message": (
                     "Leader control is unavailable"
-                    + (f": {self._leader_error}" if self._leader_error else "; start the server with --leader-port")
+                    + (
+                        f": {self._leader_error}"
+                        if self._leader_error
+                        else "; configure --leader-port or --remote-leader-bind-ip"
+                    )
                 ),
             }
             return
         self._control_source = ControlSource.LEADER
+        self._leader_pose_fresh = False
+        self._leader_resume_requires_reselect = False
         self._leader_pickup_required = True
         self._gripper_pickup_required = not self._gripper_clutch_frozen
         self._last_decision = {
@@ -1225,7 +1286,12 @@ class PhysicalRuntime:
                 "message": "The O gripper clutch applies only while leader control is selected.",
             }
             return
+        # Freeze the follower at the measured pose before changing whether
+        # future leader jaw targets are consumed. The previous jaw goal must
+        # not remain active after the UI says the gripper is frozen.
+        self._latch_leader_source_hold(measured)
         self._gripper_clutch_frozen = not self._gripper_clutch_frozen
+        self._reset_leader_gripper_limiter()
         if self._gripper_clutch_frozen:
             self._gripper_pickup_required = False
             message = "Gripper frozen at its current follower position; arm joints still follow the leader."
@@ -1346,15 +1412,11 @@ class PhysicalRuntime:
         measured = dict(observation.joint_positions)
         names = tuple(str(item["display_name"]) for item in faults)
         if names != self._protective_hold_joints:
-            self.executor.invalidate_motion_epoch_and_purge()
-            self._lease_epoch = self.executor.acquire_motion("live_teleop")
-            self.controller.initialize(measured)
-            self._leader_joint_limiter.reset()
-            self._dispatch_deadline_ns = time.monotonic_ns() + int(DISPATCH_IO_DEADLINE_S * 1e9)
             try:
-                self._dispatch({f"{name}.pos": float(measured[name]) for name in ALL_JOINT_NAMES})
-            except Exception as exc:
-                LOGGER.warning("protective_hold_dispatch_failed error=%r", exc)
+                self._latch_leader_source_hold(measured)
+            except RuntimeError:
+                self._protective_hold_joints = ()
+                return
             self._protective_hold_joints = names
         if self._control_source is ControlSource.LEADER:
             self._leader_pickup_required = True
@@ -1377,14 +1439,73 @@ class PhysicalRuntime:
             leader = self._leader_reader.read_pose()
         except Exception as exc:
             self._leader_error = f"{type(exc).__name__}: {exc}"
+            self._leader_pose = None
+            self._leader_pose_fresh = False
+            self._pending_leader_pose_transition = None
             self._leader_pickup_required = True
+            self._gripper_pickup_required = not self._gripper_clutch_frozen
+            self._leader_resume_requires_reselect = bool(
+                getattr(self._leader_reader, "is_remote", False)
+            )
+            if not getattr(self, "_leader_source_fault_latched", False):
+                try:
+                    self._latch_leader_source_hold(measured)
+                except RuntimeError:
+                    return
+                self._leader_source_fault_latched = True
             self._last_decision = {
                 "accepted": False,
                 "reason_code": ReasonCode.LEADER_UNAVAILABLE.value,
                 "message": f"Leader read failed; follower is holding with torque enabled: {self._leader_error}",
             }
             return
+        generation = int(getattr(self._leader_reader, "generation", 0))
+        if generation != getattr(self, "_leader_source_generation", generation):
+            self._leader_source_generation = generation
+            self._leader_pickup_required = True
+            self._gripper_pickup_required = not self._gripper_clutch_frozen
+            self._leader_resume_requires_reselect = bool(
+                getattr(self._leader_reader, "is_remote", False)
+            )
+            # A valid packet from a new publisher generation must invalidate
+            # the prior session just as aggressively as stale/invalid input.
+            try:
+                self._latch_leader_source_hold(measured)
+            except RuntimeError:
+                return
+            self._leader_source_fault_latched = True
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.LEADER_PICKUP_REQUIRED.value,
+                "message": (
+                    "A new remote leader session/epoch was received. Match the "
+                    "leader arm and jaw to the follower before control resumes."
+                ),
+            }
+            self._leader_pose = leader
+            self._leader_pose_fresh = False
+            self._leader_alignment_errors = leader_alignment_errors(
+                leader, measured, include_gripper=True
+            )
+            # Never dispatch on the packet that establishes a new remote
+            # session/epoch. A subsequent fresh sample must pass pickup gates.
+            return
+        self._leader_source_fault_latched = False
+        self._leader_error = None
         self._leader_pose = leader
+        if getattr(self, "_leader_resume_requires_reselect", False):
+            self._leader_pose_fresh = False
+            self._last_decision = {
+                "accepted": False,
+                "reason_code": ReasonCode.LEADER_PICKUP_REQUIRED.value,
+                "message": (
+                    "Remote leader input recovered but remains latched off. "
+                    "Press P to select keyboard, then P again to reselect the "
+                    "leader and complete arm/jaw pickup."
+                ),
+            }
+            return
+        self._leader_pose_fresh = True
         errors = leader_alignment_errors(leader, measured, include_gripper=True)
         self._leader_alignment_errors = errors
         if self._leader_pickup_required:
@@ -1410,6 +1531,7 @@ class PhysicalRuntime:
             gripper_error = leader["gripper"] - measured["gripper"]
             if abs(gripper_error) <= self._leader_gripper_pickup_tolerance_units:
                 self._gripper_pickup_required = False
+                self._reset_leader_gripper_limiter()
 
         limits = getattr(self.planner, "joint_limits_deg", {})
         outside = [
@@ -1464,10 +1586,21 @@ class PhysicalRuntime:
                 }
                 return
         action = {f"{name}.pos": value for name, value in target.items()}
+        gripper_proposal = None
         if not self._gripper_clutch_frozen and not self._gripper_pickup_required:
-            action["gripper.pos"] = leader["gripper"]
+            gripper_proposal = self._leader_gripper_limiter.propose(
+                {"gripper": measured["gripper"]},
+                {"gripper": leader["gripper"]},
+                dt_s=dt_s,
+            )
+            if gripper_proposal.feasible:
+                action["gripper.pos"] = gripper_proposal.joint_positions["gripper"]
+            else:
+                self._leader_gripper_limiter.brake(dt_s=dt_s)
         returned = dict(self._dispatch(action))
         self._leader_joint_limiter.commit(proposal)
+        if gripper_proposal is not None and gripper_proposal.feasible:
+            self._leader_gripper_limiter.commit(gripper_proposal)
         self.controller.initialize(
             {**measured, **{name.removesuffix(".pos"): value for name, value in returned.items()}}
         )
@@ -1489,6 +1622,101 @@ class PhysicalRuntime:
         }
         self._record_tick(intent, decision, observation)
         self._controller_event_sequence += 1
+
+    def _latch_leader_source_hold(self, measured: Mapping[str, float]) -> None:
+        """Purge prior-source work and hold measured pose without changing torque."""
+
+        self.executor.invalidate_motion_epoch_and_purge()
+        self.controller.initialize(measured)
+        self._leader_joint_limiter.reset()
+        self._reset_leader_gripper_limiter()
+        if not self._armed:
+            return
+        hold_action = {
+            f"{name}.pos": float(measured[name]) for name in ALL_JOINT_NAMES
+        }
+        failures = []
+        for attempt in range(2):
+            if attempt:
+                self.executor.invalidate_motion_epoch_and_purge()
+            self._lease_epoch = self.executor.acquire_motion("live_teleop")
+            self._dispatch_deadline_ns = time.monotonic_ns() + int(
+                DISPATCH_IO_DEADLINE_S * 1e9
+            )
+            try:
+                returned = dict(self._dispatch(hold_action))
+                mismatched = {
+                    name: (hold_action[name], returned.get(name))
+                    for name in hold_action
+                    if name not in returned
+                    or not math.isclose(
+                        float(returned[name]), hold_action[name], abs_tol=1e-3
+                    )
+                }
+                if mismatched:
+                    raise RuntimeError(
+                        f"follower altered/rejected measured hold targets: {mismatched}"
+                    )
+                return
+            except Exception as hold_exc:
+                failures.append(hold_exc)
+                LOGGER.warning(
+                    "remote_leader_hold_dispatch_failed attempt=%d error=%r",
+                    attempt + 1,
+                    hold_exc,
+                )
+        detail = "; ".join(f"{type(exc).__name__}: {exc}" for exc in failures)
+        self.disarm(f"measured follower hold could not be established: {detail}")
+        raise RuntimeError("measured follower hold could not be established")
+
+    def _reset_leader_gripper_limiter(self) -> None:
+        limiter = getattr(self, "_leader_gripper_limiter", None)
+        if limiter is not None:
+            limiter.reset()
+
+    def _fresh_leader_pose_for_transition(
+        self, measured: Mapping[str, float]
+    ) -> dict[str, float]:
+        """Revalidate leader state at transition authorization/execution time."""
+
+        if self._leader_reader is None or self._control_source is not ControlSource.LEADER:
+            raise RuntimeError("leader control is not active")
+        if getattr(self, "_leader_resume_requires_reselect", False):
+            raise RuntimeError("remote leader must be reselected before leader-derived motion")
+        if not getattr(self, "_leader_pose_fresh", False):
+            raise RuntimeError("no currently fresh leader sample is authorized")
+        try:
+            pose = self._leader_reader.read_pose()
+        except Exception as exc:
+            self._leader_pose = None
+            self._leader_pose_fresh = False
+            self._pending_leader_pose_transition = None
+            self._leader_pickup_required = True
+            self._gripper_pickup_required = not self._gripper_clutch_frozen
+            self._leader_resume_requires_reselect = bool(
+                getattr(self._leader_reader, "is_remote", False)
+            )
+            if not getattr(self, "_leader_source_fault_latched", False):
+                self._latch_leader_source_hold(measured)
+                self._leader_source_fault_latched = True
+            raise RuntimeError(f"leader sample is not fresh: {exc}") from exc
+        generation = int(getattr(self._leader_reader, "generation", 0))
+        if generation != getattr(self, "_leader_source_generation", generation):
+            self._leader_source_generation = generation
+            self._leader_pose = None
+            self._leader_pose_fresh = False
+            self._pending_leader_pose_transition = None
+            self._leader_pickup_required = True
+            self._gripper_pickup_required = not self._gripper_clutch_frozen
+            self._leader_resume_requires_reselect = bool(
+                getattr(self._leader_reader, "is_remote", False)
+            )
+            self._latch_leader_source_hold(measured)
+            self._leader_source_fault_latched = True
+            raise RuntimeError("leader session/epoch changed before transition execution")
+        self._leader_pose = dict(pose)
+        self._leader_pose_fresh = True
+        return dict(pose)
 
     def _dispatch(self, action: Mapping[str, float]) -> Mapping[str, float]:
         if not self._armed or self._lease_epoch is None:
@@ -1618,6 +1846,11 @@ class PhysicalRuntime:
             if self._armed and DiscreteEvent.SOFTWARE_ABORT in intent.discrete_events:
                 self.disarm("operator requested software abort")
                 return
+            if self._disarm_for_immediate_health_fault():
+                return
+            if getattr(self, "_camera_reconfigure_active", False):
+                self.controller.initialize(observation.joint_positions)
+                return
             if self._armed and not intent.input_fresh:
                 self._active_transition = None
                 self._pending_lock_event = None
@@ -1684,6 +1917,8 @@ class PhysicalRuntime:
                 if self._active_transition is not None:
                     return
             if self._active_transition is not None:
+                if not self._remote_leader_transition_is_fresh(observation):
+                    return
                 motion_requested = any(
                     abs(float(value)) > 0.0
                     for value in (
@@ -1866,6 +2101,53 @@ class PhysicalRuntime:
             }:
                 self.disarm(decision.message)
             self._controller_event_sequence += 1
+
+    def _disarm_for_immediate_health_fault(self) -> bool:
+        if not self._armed:
+            return False
+        immediate_states = {
+            ServoHealthState.SERVO_FAULT.value,
+            ServoHealthState.OFFLINE.value,
+            ServoHealthState.THERMAL_OR_VOLTAGE_FAULT.value,
+        }
+        immediate = next(
+            (
+                value
+                for value in self._health.values()
+                if value["state"] in immediate_states
+            ),
+            None,
+        )
+        if immediate is None:
+            return False
+        self.disarm(f"{immediate['display_name']}: {immediate['state']}")
+        return True
+
+    def _remote_leader_transition_is_fresh(self, observation) -> bool:
+        transition = self._active_transition
+        if not (
+            transition is not None
+            and transition.name == "leader-pose"
+            and self._leader_reader is not None
+            and getattr(self._leader_reader, "is_remote", False)
+        ):
+            return True
+        try:
+            self._fresh_leader_pose_for_transition(observation.joint_positions)
+            return True
+        except Exception as exc:
+            self._active_transition = None
+            self._pending_leader_pose_transition = None
+            if self._armed:
+                self._last_decision = {
+                    "accepted": False,
+                    "reason_code": ReasonCode.LEADER_UNAVAILABLE.value,
+                    "message": (
+                        "Remote leader became invalid during the sampled-pose "
+                        f"transition: {exc}. Measured hold established."
+                    ),
+                }
+            return False
 
     def _record_tick(self, intent, decision: CommandDecision, observation) -> None:
         if self.recorder is None:
@@ -2129,6 +2411,7 @@ class PhysicalRuntime:
                 self._pending_leader_pose_transition = None
                 if sampled_leader is None:
                     raise ValueError("no sampled leader pose is available")
+                self._fresh_leader_pose_for_transition(measured)
                 plan = plan_joint_pose_transition(
                     self.planner,
                     measured,
@@ -2199,6 +2482,12 @@ class PhysicalRuntime:
             }
         except Exception as exc:
             self._pending_lock_event = None
+            if (
+                not self._armed
+                and self._last_decision is not None
+                and self._last_decision.get("reason_code") == "SOFTWARE_ABORT"
+            ):
+                return
             reason_code = transition_rejection_reason(exc)
             self._last_decision = {
                 "accepted": False,
@@ -2251,7 +2540,11 @@ class PhysicalRuntime:
                 )
                 log_rate = (
                     LOGGER.warning
-                    if measured_leader_hz is not None and measured_leader_hz < 240.0
+                    if (
+                        measured_leader_hz is not None
+                        and not getattr(self._leader_reader, "is_remote", False)
+                        and measured_leader_hz < 240.0
+                    )
                     else LOGGER.info
                 )
                 log_rate(
@@ -2264,7 +2557,11 @@ class PhysicalRuntime:
                     else f"{measured_leader_hz:.1f}",
                     self.leader_poll_rate_hz,
                     " leader serial I/O is below 240 Hz"
-                    if measured_leader_hz is not None and measured_leader_hz < 240.0
+                    if (
+                        measured_leader_hz is not None
+                        and not getattr(self._leader_reader, "is_remote", False)
+                        and measured_leader_hz < 240.0
+                    )
                     else "",
                 )
                 rate_window_started = time.monotonic()
@@ -2373,11 +2670,15 @@ class PhysicalRuntime:
                     self, "_robot_control_actual_fps", 0.0
                 ),
                 "leader_pickup_required": getattr(self, "_leader_pickup_required", False),
+                "leader_resume_requires_reselect": getattr(
+                    self, "_leader_resume_requires_reselect", False
+                ),
                 "leader_pose": (
                     None
                     if getattr(self, "_leader_pose", None) is None
                     else dict(self._leader_pose)
                 ),
+                "leader_pose_fresh": getattr(self, "_leader_pose_fresh", False),
                 "leader_alignment_errors": dict(
                     getattr(self, "_leader_alignment_errors", {})
                 ),
