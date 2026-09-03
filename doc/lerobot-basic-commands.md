@@ -1376,6 +1376,19 @@ manual exposure, raw exposure `1500`, dynamic frame rate `0`, gain `100`,
 brightness `0`, contrast `32`, saturation `64`, gamma `100`, automatic white
 balance, autofocus, and backlight compensation `1`.
 
+Later that day, at the operator's request, the global camera was restored to
+automatic/daylight exposure. Current verified readback is aperture-priority
+automatic exposure, dynamic frame rate `1`, gain `0`, backlight compensation
+`1`, automatic white balance, autofocus, brightness `0`, contrast `32`,
+saturation `64`, and gamma `100`. The inactive manual-exposure register still
+reports `1500`; it is not the active exposure target while automatic mode is
+selected. At 640x480 MJPEG, the automatic stream delivered `86` frames in
+`5.00 s` (about 17 FPS). A fresh frame had mean grayscale `104.07`, center mean
+`103.36`, `1.76%` of pixels below 16, and none above 245. This automatic
+profile is the current live state and provides the better-balanced image; use
+the manual low-light profile above only when near-30-FPS capture is more
+important than shadow detail.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.

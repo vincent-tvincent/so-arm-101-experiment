@@ -116,6 +116,13 @@ approximately 30 FPS each. The illuminated task region was visible, while the
 unlit global background remained dark. See `doc/lerobot-basic-commands.md` for
 the exact stable-by-id `cameractrls` command and image caveats.
 
+The global camera was subsequently restored to automatic/daylight exposure at
+the operator's request. Automatic mode with dynamic frame rate `1` and gain `0`
+is the current active state. It produced the better-balanced 640x480 image
+(mean grayscale `104.07`, `1.76%` below 16, no pixels above 245) while returning
+the global stream to about 17 FPS. The wrist camera remains automatic and was
+last verified at 30 FPS at 640x480.
+
 ## Authentication
 
 Use separate random token files for leader transport and UI login. Each must

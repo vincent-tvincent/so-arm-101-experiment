@@ -140,12 +140,16 @@ the Mac's 16 GB unified-memory limit.
   both cameras delivered `149` frames in `5.00 s` concurrently at 640x480
   MJPEG. The central global task region was visible, but the unlit background
   remained dark; reapply and visually verify the profile after camera reconnect.
+- The current global-camera state was subsequently restored to automatic
+  exposure with dynamic frame rate `1` and gain `0`. At 640x480 it delivered
+  about 17 FPS but produced the better-balanced image: mean grayscale `104.07`,
+  `1.76%` below 16, and no pixels above 245. Treat the manual low-light result
+  above as an available high-rate profile, not the current setting.
 
-The `blue-lobster` user currently receives camera ACLs but was not a member of
-`dialout` at the last scan, so the follower serial device was not accessible.
-Do not weaken `/dev/ttyACM0` permissions. Add the user with
-`sudo usermod -aG dialout blue-lobster`, then sign out and back in (or reboot)
-and recheck access before any follower connection.
+The `blue-lobster` user is now a member of `dialout`; a fresh SSH login verified
+read/write access to the stable follower serial path. Do not weaken
+`/dev/ttyACM0` permissions, and recheck group membership and access after host
+or udev changes before any follower connection.
 
 Use up to 20 CPU threads where the workload supports safe parallelism, while
 respecting the 30 GiB RAM limit. Do not use the GPU until its driver state is
