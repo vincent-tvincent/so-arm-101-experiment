@@ -135,6 +135,11 @@ the Mac's 16 GB unified-memory limit.
   17 FPS in the current lighting. The wrist camera delivered 25 FPS at
   1920x1080 MJPEG and 30 FPS at 640x480 MJPEG. A simultaneous five-second read
   delivered about 17/25 FPS at global 1280x720 and wrist 1920x1080.
+- After applying the documented Linux low-light profile to the global camera
+  (manual exposure, raw exposure `1500`, dynamic frame rate `0`, gain `100`),
+  both cameras delivered `149` frames in `5.00 s` concurrently at 640x480
+  MJPEG. The central global task region was visible, but the unlit background
+  remained dark; reapply and visually verify the profile after camera reconnect.
 
 The `blue-lobster` user currently receives camera ACLs but was not a member of
 `dialout` at the last scan, so the follower serial device was not accessible.

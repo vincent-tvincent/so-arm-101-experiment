@@ -108,6 +108,14 @@ Simultaneous capture delivered about 17 FPS for global 1280x720 MJPEG and 25
 FPS for wrist 1920x1080 MJPEG. Wrist 640x480 delivered 30 FPS. These are
 observed rates, not guaranteed targets.
 
+On September 3, 2026, the Linux translation of the documented low-light
+profile was applied to the global camera: manual exposure, raw exposure `1500`,
+dynamic frame rate `0`, and gain `100`. Readback matched. With both cameras at
+640x480 MJPEG, simultaneous five-second captures delivered `149/149` frames,
+approximately 30 FPS each. The illuminated task region was visible, while the
+unlit global background remained dark. See `doc/lerobot-basic-commands.md` for
+the exact stable-by-id `cameractrls` command and image caveats.
+
 ## Authentication
 
 Use separate random token files for leader transport and UI login. Each must
@@ -145,7 +153,7 @@ cd /run/media/blue-lobster/disk3/so-arm-101
   --calibration-dir=calibration/so_follower \
   --global-camera=/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam-5648-5MP-S-HDR_SN0001-video-index0 \
   --wrist-camera=/dev/v4l/by-id/usb-CN02KX4NLG0004ABK00_USB_Camera_CN02KX4NLG0004ABK00-video-index0 \
-  --global-resolution=1280x720 --wrist-resolution=1920x1080 \
+  --global-resolution=640x480 --wrist-resolution=640x480 \
   --remote-leader-bind-ip=100.110.26.36 \
   --remote-leader-sender-ip=100.88.71.113 \
   --remote-leader-port=9876 \

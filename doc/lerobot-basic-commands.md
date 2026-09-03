@@ -1347,6 +1347,25 @@ static-scene alternative, but it was not motion validated and can add blur.
 After a camera reconnect, read back and reapply these controls because UVC
 state is not a durable firmware setting.
 
+On the current Linux follower host, use the installed `cameractrls` script
+outside snap confinement so it can open the stable by-id path. The Linux V4L2
+names corresponding to the same profile are:
+
+```bash
+python3 /snap/cameractrls/current/usr/bin/cameractrls.py \
+  -d /dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam-5648-5MP-S-HDR_SN0001-video-index0 \
+  -c auto_exposure=manual_mode,exposure_time_absolute=1500,exposure_dynamic_framerate=0,gain=100
+```
+
+Verified September 3, 2026: readback returned manual exposure, raw exposure
+`1500`, dynamic frame rate `0`, and gain `100`. With both cameras requested as
+640x480 MJPEG at 30 FPS, each delivered `149` frames in `5.00 s` concurrently.
+The captured global frame had mean grayscale `34.21`, `62.53%` of pixels below
+16, and `2.97%` above 245: the illuminated task region was visible, but the
+unlit background remained dark and the direct lamp created a clipped hotspot.
+This is the documented low-light/high-rate profile, not a general image-quality
+claim. Reapply and visually check it after reconnecting the camera.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.
