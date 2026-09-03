@@ -1412,6 +1412,16 @@ above 245, and `2.47%` center highlight clipping. This preserves the lit task
 objects and 30 FPS but leaves the background dark; use diffuse lighting or
 return to automatic exposure when full-scene visibility matters more.
 
+After the concentrated task light was removed or substantially reduced, the
+`500/0` bright-scene profile became unusably dark (mean grayscale `9.89`,
+`73.41%` below 16). At the operator's request, the current global-camera state
+was restored to the manual low-light profile: raw exposure `1500`, gain `100`,
+and dynamic frame rate `0`. Readback matched, and 640x480 MJPEG delivered `149`
+frames in `5.00 s`. The fresh frame had mean grayscale `105.59`, center mean
+`123.77`, `12.89%` below 16, `5.31%` above 245, and `5.86%` center highlight
+clipping. The task objects are clearly visible; some white-surface detail is
+clipped. This `1500/100` profile is the current live setting.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.

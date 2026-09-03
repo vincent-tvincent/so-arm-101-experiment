@@ -130,6 +130,12 @@ delivered `149` frames in `5.00 s` at 640x480. The lit task objects remain
 visible, but the background is dark. The older low-light `1500/100` profile is
 not suitable under this lamp because it severely clips the task-area center.
 
+After that concentrated light was removed or reduced, the global camera was
+restored to manual exposure `1500`, gain `100`, and dynamic frame rate `0`.
+This is the current active profile. It delivered `149` frames in `5.00 s` at
+640x480, with mean grayscale `105.59`; task objects are visible, with moderate
+white-surface highlight clipping (`5.31%` full frame).
+
 ## Authentication
 
 Use separate random token files for leader transport and UI login. Each must

@@ -151,6 +151,11 @@ the Mac's 16 GB unified-memory limit.
   visible with `2.47%` center highlight clipping, but the background is dark.
   Do not reuse the old `1500/100` low-light profile under this lamp; it clipped
   `53.92%` of the center region.
+- After that concentrated light was removed or reduced, `500/0` became nearly
+  black. The current global-camera state is restored to manual exposure `1500`,
+  gain `100`, and dynamic frame rate `0`. It delivered `149` frames in `5.00 s`
+  at 640x480; task objects are visible, with `5.31%` full-frame highlight
+  clipping on the white surface.
 
 The `blue-lobster` user is now a member of `dialout`; a fresh SSH login verified
 read/write access to the stable follower serial path. Do not weaken
