@@ -1366,6 +1366,16 @@ unlit background remained dark and the direct lamp created a clipped hotspot.
 This is the documented low-light/high-rate profile, not a general image-quality
 claim. Reapply and visually check it after reconnecting the camera.
 
+A later September 3 live recheck under the then-current scene lighting retained
+this profile rather than switching back to daylight automatic mode. A fresh
+640x480 frame had mean grayscale `71.64`, center-region mean `78.36`, `20.62%`
+of full-frame pixels below 16, and only `0.02%` above 245. The work surface and
+task objects were visible without meaningful highlight clipping; the remaining
+deep shadows were primarily outside the task area. Readback still matched
+manual exposure, raw exposure `1500`, dynamic frame rate `0`, gain `100`,
+brightness `0`, contrast `32`, saturation `64`, gamma `100`, automatic white
+balance, autofocus, and backlight compensation `1`.
+
 #### Restore global-camera automatic exposure
 
 Verified August 4, 2026: the global Arducam is UVC `0x0c40:0x0454`.
