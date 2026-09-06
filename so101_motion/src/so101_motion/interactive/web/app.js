@@ -387,6 +387,19 @@
     const positionOnly = mode === "position_only";
     const orientationIndependent = mode === "elevation_roll";
     const transitionActive = Boolean(state.active_transition);
+    const recovery = state.camera_boundary_recovery || {};
+    const motionHold = state.motion_hold || {};
+    const motionHeld = Boolean(motionHold.active || recovery.active);
+    const recoverButton = el("recover-camera-boundary");
+    recoverButton.hidden = !physical || !(recovery.needed || recovery.active);
+    recoverButton.disabled = role !== "control" || !state.armed || !state.input_fresh
+      || Boolean(recovery.active) || Boolean(state.physical_replay_active)
+      || Object.keys(state.camera_errors || {}).length > 0;
+    recoverButton.textContent = recovery.active ? "Recovering camera clearance…" : "Recover camera clearance";
+    recoverButton.title = "Slow wrist-only exit from a nearby recorded clearance boundary; other joints stay fixed";
+    const resumeButton = el("resume-motion");
+    resumeButton.hidden = !physical || !motionHold.active;
+    resumeButton.disabled = role !== "control" || !state.input_fresh || !motionHold.resume_allowed;
     el("backend-label").textContent = `SO-101 / ${state.backend}`;
     const torqueLabel = physical || physicalSetup ? "Torque" : "Simulation";
     el("arm").textContent = `${torqueLabel} ${state.armed ? "enabled" : "disabled"} · Enter`;
@@ -434,7 +447,7 @@
       const button = el(buttonId);
       const available = presetNames.includes(presetName);
       button.hidden = false;
-      button.disabled = !physical || role !== "control" || !state.input_fresh || !state.armed || transitionActive || orientationLocked || !available;
+      button.disabled = !physical || role !== "control" || !state.input_fresh || !state.armed || transitionActive || motionHeld || orientationLocked || !available;
       button.title = !physical
         ? "Physical pose presets are unavailable in simulation"
         : !available
@@ -503,6 +516,7 @@
         || physicalSetup
         || leaderSelected
         || transitionActive
+        || motionHeld
         || (orientationJog && !orientationIndependent);
       if (button.disabled) releaseJogButton(button);
       button.title = leaderSelected
@@ -528,6 +542,7 @@
       || physicalSetup
       || leaderSelected
       || transitionActive
+      || motionHeld
       || orientationLocked;
     setToggleCard("toggle-position", positionOnly, positionToggleDisabled);
     el("toggle-position").disabled = positionToggleDisabled;
@@ -539,6 +554,11 @@
           ? `Wait for the ${state.active_transition} transition to finish`
           : "Toggle between position-only IK and independent elevation/wrist-roll control";
     renderPoseAlignment(state);
+    if (motionHeld) {
+      for (const id of ["control-source", "gripper-clutch", "speed-slider", "move-to-leader"]) {
+        el(id).disabled = true;
+      }
+    }
     const strip = el("health-strip");
     strip.replaceChildren();
     Object.entries(state.servo_health || {}).forEach(([jointName, health]) => {
@@ -776,6 +796,14 @@
   el("move-home").addEventListener("click", () => {
     clearKeys();
     sequenced("request_transition", { event: "request_home", confirmed: true });
+  });
+  el("recover-camera-boundary").addEventListener("click", () => {
+    clearKeys();
+    sequenced("recover_camera_boundary", { confirmed: true });
+  });
+  el("resume-motion").addEventListener("click", () => {
+    clearKeys();
+    sequenced("resume_motion", { confirmed: true });
   });
   el("move-partial-home").addEventListener("click", () => {
     clearKeys();

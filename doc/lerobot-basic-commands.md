@@ -10,6 +10,10 @@ This is a local quick reference for the Waveshare SO-ARM101 leader, follower,
 global Arducam, and wrist camera used with this Mac. It matches the installed
 LeRobot `0.6.0` command-line interface.
 
+September 5 control update: see [camera-loss hold and clearance recovery](camera-hold-and-clearance-recovery.md)
+for the offline-verified changes to camera faults and recovery from a flagged
+starting pose. Activation of the running Linux controller is a separate step.
+
 ## Known hardware mapping
 
 | Device | Local identity |

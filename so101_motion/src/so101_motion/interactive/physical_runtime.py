@@ -26,6 +26,7 @@ from .artifacts import (
     sha256_file,
 )
 from .controller import InteractiveController, InteractiveSafetyError
+from .boundary_recovery import WristBoundaryRecovery
 from .hardware_io import HardwareIOExecutor
 from .input_router import BrowserInputRouter, InputRouterConfig
 from .leader_control import (
@@ -350,6 +351,18 @@ def _install_minimum_single_motor_retries(bus, minimum_retries: int) -> None:
     bus.so101_minimum_single_motor_retries = minimum_retries
 
 
+def _motor_connected_follower_type(follower_type):
+    class CameraIndependentFollower(follower_type):
+        @property
+        def is_connected(self) -> bool:
+            # The official send_action decorator otherwise treats a lost USB
+            # camera as a lost motor bus. Keep its clipping/dispatch logic,
+            # but let the runtime supervise camera readiness independently.
+            return bool(self.bus.is_connected)
+
+    return CameraIndependentFollower
+
+
 def make_official_follower_factory(
     *,
     port: str,
@@ -420,7 +433,7 @@ def make_official_follower_factory(
             use_degrees=True,
             cameras=cameras,
         )
-        robot = follower_type(config)
+        robot = _motor_connected_follower_type(follower_type)(config)
         best_effort_camera_type = _best_effort_opencv_camera_type()
         for role, camera_config in cameras.items():
             camera_type = (
@@ -619,6 +632,8 @@ class PhysicalRuntime:
         if camera_boundary_path is not None:
             self.camera_boundary = WristCameraSafetyBoundary.load(camera_boundary_path)
             self.camera_boundary.validate_kinematics(self.planner)
+            if motor_calibration_path is not None:
+                self.camera_boundary.validate_motor_calibration(motor_calibration_path)
         self.camera_motion_envelope = (
             None
             if camera_motion_envelope_path is None
@@ -790,6 +805,15 @@ class PhysicalRuntime:
         self._simulation_passed_candidates: set[str] = set()
         self._replay_thread: threading.Thread | None = None
         self._replay_active = False
+        self._replay_torque_enabled = False
+        self._camera_hold_latched = False
+        self._boundary_hold_latched = False
+        self._boundary_recovery_needed = False
+        self._boundary_recovery: WristBoundaryRecovery | None = None
+        self._boundary_recovery_requested = False
+        self._resume_motion_requested = False
+        self._pending_recovery_hold = False
+        self._required_camera_roles = tuple(required_camera_roles or self.camera_selection or initial.cameras)
         self._software_abort_requested = threading.Event()
         self._dataset = None
         self.recorder: LeRobotEpisodeRecorder | None = None
@@ -878,7 +902,14 @@ class PhysicalRuntime:
                 self._active_transition = None
                 self._pending_lock_event = None
                 if self._latest_observation is not None:
+                    if getattr(self, "_boundary_recovery", None) is not None:
+                        self._enter_motion_hold(
+                            self._latest_observation, camera=False,
+                            message="Recovery stopped when control ownership changed; holding.",
+                        )
                     self.controller.initialize(self._latest_observation.joint_positions)
+                self._boundary_recovery_requested = False
+                self._resume_motion_requested = False
                 self._last_decision = {
                     "accepted": False,
                     "reason_code": "INPUT_INACTIVE",
@@ -901,6 +932,8 @@ class PhysicalRuntime:
                 return
             try:
                 observation = self.executor.submit_observation(priority=0).result(timeout=2.0)
+                if self._camera_faults(observation):
+                    raise RuntimeError("Restore the configured cameras before enabling torque")
                 self._latest_observation = observation
                 self._last_dispatch = None
                 self.controller.initialize(observation.joint_positions)
@@ -923,6 +956,13 @@ class PhysicalRuntime:
             except Exception as exc:
                 reason = f"{reason}; torque-off request failed: {type(exc).__name__}: {exc}"
             self._armed = False
+            self._replay_torque_enabled = False
+            self._boundary_recovery = None
+            self._boundary_recovery_requested = False
+            self._resume_motion_requested = False
+            self._camera_hold_latched = False
+            self._boundary_hold_latched = False
+            self._pending_recovery_hold = False
             self._lease_epoch = None
             self._active_transition = None
             self._pending_lock_event = None
@@ -938,6 +978,23 @@ class PhysicalRuntime:
         if client_id != self._control_client_id:
             raise PermissionError("observer clients cannot send control input")
         kind = message.get("type")
+        if kind in {"recover_camera_boundary", "resume_motion"}:
+            if message.get("confirmed") is not True:
+                raise PermissionError("recovery/resume requires explicit confirmation")
+            with self._state_lock:
+                if (not self._armed or getattr(self, "_replay_active", False)
+                        or getattr(self, "_active_transition", None) is not None
+                        or getattr(self, "_boundary_recovery", None) is not None):
+                    raise RuntimeError("recovery/resume requires armed, idle live control")
+                with self._input_lock:
+                    if not self.router.input_is_fresh():
+                        raise RuntimeError("fresh control input is required")
+                    self.router.clear()
+                if kind == "recover_camera_boundary":
+                    self._boundary_recovery_requested = True
+                else:
+                    self._resume_motion_requested = True
+            return
         if kind == "arm":
             self._software_abort_requested.clear()
             self.arm(client_id, message.get("confirmed") is True)
@@ -1054,6 +1111,11 @@ class PhysicalRuntime:
             self._marker_exactness = exactness
             return
         if kind == "replay_physical":
+            if (self._camera_faults(self._latest_observation)
+                    or getattr(self, "_camera_hold_latched", False)
+                    or getattr(self, "_boundary_hold_latched", False)
+                    or getattr(self, "_boundary_recovery", None) is not None):
+                raise RuntimeError("Clear camera/clearance holds and Resume motion before replay")
             candidate_id = str(message.get("candidate_id", ""))
             confirmation = str(message.get("confirmation", ""))
             if self._replay_thread is not None and self._replay_thread.is_alive():
@@ -1431,6 +1493,177 @@ class PhysicalRuntime:
                 "Torque remains enabled. Clear the obstruction; leader control resumes only after pickup alignment."
             ),
         }
+
+    def _camera_faults(self, observation) -> dict[str, str]:
+        errors = dict(getattr(observation, "camera_errors", {}))
+        for role in getattr(self, "_required_camera_roles", ()):
+            if role not in getattr(observation, "cameras", {}):
+                errors.setdefault(role, "No frame from the configured camera")
+        return errors
+
+    def _enter_motion_hold(self, observation, *, camera: bool, message: str) -> None:
+        """Cancel all pending motion and establish a motor-only measured hold."""
+        if camera:
+            self._camera_hold_latched = True
+        else:
+            self._boundary_hold_latched = True
+        self._active_transition = None
+        self._pending_lock_event = None
+        self._authorized_transition = None
+        self._pending_leader_pose_transition = None
+        self._boundary_recovery = None
+        self._boundary_recovery_requested = False
+        self._resume_motion_requested = False
+        with self._input_lock:
+            self.router.clear()
+        if getattr(self, "_replay_torque_enabled", False):
+            # Replay already enabled torque; this does not arm or write torque.
+            self._armed = True
+        self._leader_pickup_required = True
+        self._gripper_pickup_required = not getattr(self, "_gripper_clutch_frozen", False)
+        self._leader_resume_requires_reselect = bool(
+            getattr(getattr(self, "_leader_reader", None), "is_remote", False)
+        )
+        self._latch_leader_source_hold(observation.joint_positions)
+        self._last_decision = {
+            "accepted": False,
+            "reason_code": ReasonCode.CAMERA_HOLD.value if camera else ReasonCode.CAMERA_BOUNDARY.value,
+            "message": message,
+        }
+
+    def _process_motion_holds(self, observation, intent) -> bool:
+        """Camera faults and boundary recovery take priority over every motion source."""
+        if not (self._armed or getattr(self, "_replay_torque_enabled", False)):
+            return False
+        if getattr(self, "_pending_recovery_hold", False):
+            self._pending_recovery_hold = False
+            self._enter_motion_hold(
+                observation, camera=False,
+                message="Recovery stopped after an I/O timeout; holding the fresh measured pose.",
+            )
+            return True
+        errors = self._camera_faults(observation)
+        if errors:
+            message = (
+                f"Camera unavailable ({', '.join(sorted(errors))}); holding measured pose "
+                "with torque enabled. Restore the cameras, then Resume motion."
+            )
+            if not getattr(self, "_camera_hold_latched", False):
+                self._enter_motion_hold(observation, camera=True, message=message)
+            else:
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_HOLD.value,
+                    "message": message,
+                }
+                self._resume_motion_requested = False
+                self._boundary_recovery_requested = False
+            return True
+
+        boundary = getattr(self, "camera_boundary", None)
+        hazardous = bool(boundary and boundary.assess_joint_pose(
+            self.planner, observation.joint_positions
+        ).hazardous)
+        self._boundary_recovery_needed = hazardous
+        stale_recovery_health = any(
+            self._health.get(name, {}).get("state", ServoHealthState.UNKNOWN.value)
+            in {ServoHealthState.UNKNOWN.value, ServoHealthState.STALE.value}
+            for name in ALL_JOINT_NAMES
+        )
+        recovery = getattr(self, "_boundary_recovery", None)
+        requested = getattr(self, "_boundary_recovery_requested", False)
+        self._boundary_recovery_requested = False
+        if hazardous and recovery is None and not getattr(self, "_boundary_hold_latched", False):
+            self._enter_motion_hold(
+                observation, camera=False,
+                message="Measured pose entered the camera boundary; holding. Use Recover camera clearance.",
+            )
+        if requested:
+            if (not intent.input_fresh or stale_recovery_health or getattr(self, "_replay_active", False)
+                    or self._active_transition is not None):
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_BOUNDARY.value,
+                    "message": "Recovery requires fresh motor health and fresh, idle live control.",
+                }
+                return True
+            if not hazardous:
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_BOUNDARY.value,
+                    "message": "The measured pose is clear; use Resume motion if held.",
+                }
+                return True
+            try:
+                recovery = WristBoundaryRecovery(
+                    self.planner, boundary, observation.joint_positions,
+                    control_rate_hz=self.control_rate_hz,
+                    started_ns=time.monotonic_ns(),
+                    motion_envelope=getattr(self, "camera_motion_envelope", None),
+                )
+                self._enter_motion_hold(
+                    observation, camera=False,
+                    message="Starting a bounded wrist-only camera-clearance recovery.",
+                )
+                self._camera_hold_latched = False  # Fresh cameras were checked above.
+                self._boundary_recovery = recovery
+            except ValueError as exc:
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_BOUNDARY.value,
+                    "message": str(exc),
+                }
+                return True
+        if recovery is not None:
+            try:
+                if not intent.input_fresh:
+                    raise ValueError("Recovery stopped because control input became inactive")
+                if stale_recovery_health:
+                    raise ValueError("Recovery stopped because motor health became stale")
+                action = recovery.next_action(observation.joint_positions, now_ns=time.monotonic_ns())
+                if action:
+                    self._dispatch_deadline_ns = time.monotonic_ns() + int(DISPATCH_IO_DEADLINE_S * 1e9)
+                    returned = self._dispatch(action)
+                    recovery.validate_return(action, returned)
+                if recovery.complete:
+                    self._enter_motion_hold(
+                        observation, camera=False,
+                        message="Camera clearance recovered; holding. Select Resume motion to continue.",
+                    )
+                    self._boundary_recovery_needed = False
+                else:
+                    self._last_decision = {
+                        "accepted": True, "reason_code": ReasonCode.CAMERA_RECOVERY.value,
+                        "message": f"Slow wrist-only recovery toward {recovery.target_roll:.2f} degrees.",
+                    }
+            except (ValueError, TimeoutError) as exc:
+                self._enter_motion_hold(observation, camera=False, message=str(exc))
+            return True
+
+        held = getattr(self, "_camera_hold_latched", False) or getattr(self, "_boundary_hold_latched", False)
+        if getattr(self, "_resume_motion_requested", False):
+            self._resume_motion_requested = False
+            if hazardous or not intent.input_fresh or getattr(self, "_replay_active", False):
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_BOUNDARY.value,
+                    "message": "Resume requires clear camera geometry, fresh cameras, and fresh live input.",
+                }
+                return True
+            if held:
+                self._latch_leader_source_hold(observation.joint_positions)
+                with self._input_lock:
+                    self.router.clear()
+                self._camera_hold_latched = False
+                self._boundary_hold_latched = False
+                self._last_decision = {
+                    "accepted": True, "reason_code": ReasonCode.OK.value,
+                    "message": "Motion resumed from the measured pose; previous commands were discarded.",
+                }
+                return True  # Never execute the pre-resume intent on this tick.
+        if held:
+            if getattr(self, "_camera_hold_latched", False):
+                self._last_decision = {
+                    "accepted": False, "reason_code": ReasonCode.CAMERA_HOLD.value,
+                    "message": "Cameras recovered; holding with torque enabled until Resume motion.",
+                }
+            return True
+        return False
 
     def _leader_tick(self, observation, dt_s: float, intent) -> None:
         assert self._leader_reader is not None
@@ -1848,6 +2081,22 @@ class PhysicalRuntime:
                 return
             if self._disarm_for_immediate_health_fault():
                 return
+            soft_faults = [value for value in self._health.values() if value["state"] in {
+                ServoHealthState.STALLED.value, ServoHealthState.OVERLOADED.value,
+            }]
+            if soft_faults and getattr(self, "_replay_active", False):
+                self.disarm("Replay stopped after servo stall/overload")
+                return
+            if soft_faults and (getattr(self, "_boundary_recovery", None) is not None
+                                or getattr(self, "_boundary_recovery_requested", False)):
+                self._boundary_recovery = None
+                self._boundary_recovery_requested = False
+                self._enter_protective_hold(observation, soft_faults)
+                return
+            if self._process_motion_holds(observation, intent):
+                return
+            if getattr(self, "_replay_active", False):
+                return
             if getattr(self, "_camera_reconfigure_active", False):
                 self.controller.initialize(observation.joint_positions)
                 return
@@ -2103,7 +2352,7 @@ class PhysicalRuntime:
             self._controller_event_sequence += 1
 
     def _disarm_for_immediate_health_fault(self) -> bool:
-        if not self._armed:
+        if not (self._armed or getattr(self, "_replay_torque_enabled", False)):
             return False
         immediate_states = {
             ServoHealthState.SERVO_FAULT.value,
@@ -2287,11 +2536,18 @@ class PhysicalRuntime:
         if bundle is None:
             self.workflow.status_message = "No generated bundle is available"
             return
+        if (self._camera_faults(self._latest_observation)
+                or getattr(self, "_camera_hold_latched", False)
+                or getattr(self, "_boundary_hold_latched", False)):
+            self.workflow.status_message = "Clear camera/clearance holds and Resume motion before replay"
+            return
         self._replay_active = True
         try:
-            self.disarm("switching from live teleop to candidate replay")
-            self._software_abort_requested.clear()
-            self.executor.submit_torque_action(True, priority=-20).result(timeout=2.0)
+            with self._state_lock:
+                self.disarm("switching from live teleop to candidate replay")
+                self._software_abort_requested.clear()
+                self.executor.submit_torque_action(True, priority=-20).result(timeout=2.0)
+                self._replay_torque_enabled = True
             report = self.replay.replay_hardware(
                 bundle,
                 candidate_id,
@@ -2302,18 +2558,41 @@ class PhysicalRuntime:
                 abort_check=lambda: (
                     self._software_abort_requested.is_set()
                     or not self.router.input_is_fresh()
+                    or getattr(self, "_camera_hold_latched", False)
+                    or getattr(self, "_boundary_hold_latched", False)
+                    or bool(self._camera_faults(self._latest_observation))
                 ),
             )
             self.workflow.status_message = report.message
         except Exception as exc:
             self.workflow.status_message = f"Physical replay rejected: {type(exc).__name__}: {exc}"
         finally:
-            self.executor.invalidate_motion_epoch_and_purge()
-            try:
-                self.executor.submit_torque_action(False, priority=-20).result(timeout=2.0)
-            except Exception:
-                pass
-            self._replay_active = False
+            with self._state_lock:
+                self._replay_active = False
+                retain_hold = (
+                    getattr(self, "_replay_torque_enabled", False)
+                    and not self._software_abort_requested.is_set()
+                    and (getattr(self, "_camera_hold_latched", False)
+                         or getattr(self, "_boundary_hold_latched", False)
+                         or bool(self._camera_faults(self._latest_observation)))
+                )
+                if retain_hold:
+                    # Replay invalidates its lease in finally. Re-establish a
+                    # measured hold under the live owner, without a torque-off.
+                    try:
+                        observation = self.executor.submit_observation(
+                            priority=0, include_cameras=False,
+                        ).result(timeout=2.0)
+                        self._enter_motion_hold(
+                            observation, camera=True,
+                            message="Replay stopped after camera/clearance loss; holding with torque enabled.",
+                        )
+                    except Exception as exc:
+                        self.disarm(f"Replay motor hold failed: {exc}")
+                        self.workflow.status_message = f"Replay motor hold failed: {exc}"
+                    self._replay_torque_enabled = False
+                else:
+                    self.disarm("Physical replay finished or stopped")
 
     def _start_transition_if_requested(self, intent, measured: Mapping[str, float]) -> None:
         requested = [
@@ -2612,6 +2891,14 @@ class PhysicalRuntime:
         """Drop stale motion work and retry I/O without turning torque off."""
 
         with self._state_lock:
+            if getattr(self, "_boundary_recovery", None) is not None:
+                self._boundary_recovery = None
+                self._boundary_recovery_requested = False
+                self._resume_motion_requested = False
+                self._boundary_hold_latched = True
+                self._pending_recovery_hold = True
+                with self._input_lock:
+                    self.router.clear()
             self._active_transition = None
             if self._armed:
                 self.executor.invalidate_motion_epoch_and_purge()
@@ -2723,6 +3010,21 @@ class PhysicalRuntime:
                 "physical_hardware_enabled": True,
                 "camera_roles": list(self._display_cameras),
                 "camera_errors": dict(observation.camera_errors),
+                "motion_hold": {
+                    "active": bool(getattr(self, "_camera_hold_latched", False)
+                                   or getattr(self, "_boundary_hold_latched", False)),
+                    "resume_allowed": bool(self._armed and not self._camera_faults(observation)
+                                           and not getattr(self, "_boundary_recovery_needed", False)
+                                           and getattr(self, "_boundary_recovery", None) is None),
+                },
+                "camera_boundary_recovery": {
+                    "needed": getattr(self, "_boundary_recovery_needed", False),
+                    "active": getattr(self, "_boundary_recovery", None) is not None,
+                    "target_wrist_roll_deg": (
+                        self._boundary_recovery.target_roll
+                        if getattr(self, "_boundary_recovery", None) is not None else None
+                    ),
+                },
                 "camera_catalog": [dict(item) for item in self.camera_catalog],
                 "camera_selection": dict(self.camera_selection),
                 "camera_resolution_options": [
