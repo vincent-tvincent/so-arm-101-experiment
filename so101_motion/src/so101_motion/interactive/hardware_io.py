@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from ..models import ALL_JOINT_NAMES
+from .camera_recovery import wait_for_camera_frame
 from .motion_lease import MotionLease
 from .observation import (
     CameraFrameEnvelope,
@@ -139,6 +140,7 @@ class HardwareIOExecutor:
         self._camera_recovery_after_ns: dict[str, int] = {}
         self._cached_cameras: dict[str, CameraFrameEnvelope] = {}
         self._cached_camera_errors: dict[str, str] = {}
+        self._camera_cleanup_pending: list[Any] = []
         self.motion_lease = MotionLease()
 
     @property
@@ -326,7 +328,7 @@ class HardwareIOExecutor:
                 bus.disconnect(disable_torque=False)
             except BaseException as exc:
                 errors.append(exc)
-        for camera in getattr(robot, "cameras", {}).values():
+        for camera in [*getattr(robot, "cameras", {}).values(), *self._camera_cleanup_pending]:
             if bool(getattr(camera, "is_connected", False)) or getattr(
                 camera, "thread", None
             ) is not None:
@@ -334,6 +336,7 @@ class HardwareIOExecutor:
                     camera.disconnect()
                 except BaseException as exc:
                     errors.append(exc)
+        self._camera_cleanup_pending.clear()
         self._connected = False
         self._robot = None
         return errors
@@ -490,12 +493,28 @@ class HardwareIOExecutor:
             self.frame_hub.publish(envelope)
             return envelope
         if request.kind is IOCommandKind.RECONFIGURE_CAMERA:
+            # A failed replacement may still own a blocked native read. Keep
+            # its reference and prohibit another open until cleanup succeeds.
+            for pending in list(self._camera_cleanup_pending):
+                try:
+                    pending.disconnect()
+                except BaseException as exc:
+                    raise RuntimeError("Previous camera cleanup is incomplete; no new capture opened") from exc
+                self._camera_cleanup_pending.remove(pending)
             role = str(request.payload["role"])
             old_camera = robot.cameras.get(role)
             new_camera = request.payload["camera_factory"]()
             old_source = getattr(old_camera, "index_or_path", object())
             new_source = getattr(new_camera, "index_or_path", object())
             same_source = old_camera is not None and old_source == new_source
+            old_config = getattr(old_camera, "config", None)
+            if same_source and old_config is not None and old_config == getattr(new_camera, "config", None):
+                try:
+                    old_camera.read_latest()
+                except Exception:
+                    pass  # An explicit Apply may retry an unhealthy same-source capture.
+                else:
+                    return None  # Healthy unchanged settings do not require a stream restart.
             if same_source and (
                 bool(getattr(old_camera, "is_connected", False))
                 or getattr(old_camera, "thread", None) is not None
@@ -503,11 +522,9 @@ class HardwareIOExecutor:
                 old_camera.disconnect()
             try:
                 new_camera.connect()
-                # Treat replacement as a transaction: do not discard the old
-                # role assignment until the replacement has produced a frame.
-                # OpenCVCamera.connect() warms up by default, while this read
-                # also covers compatible camera implementations used here.
-                new_camera.read_latest()
+                # Commit only after a usable frame, allowing bounded startup
+                # latency without closing and reopening a healthy new capture.
+                wait_for_camera_frame(new_camera)
             except BaseException:
                 if bool(getattr(new_camera, "is_connected", False)) or getattr(
                     new_camera, "thread", None
@@ -516,6 +533,10 @@ class HardwareIOExecutor:
                         new_camera.disconnect()
                     except BaseException as cleanup_error:
                         LOGGER.error("Failed to clean up replacement camera: %s", cleanup_error)
+                        self._camera_cleanup_pending.append(new_camera)
+                        raise RuntimeError(
+                            "Replacement camera cleanup failed; previous capture was not reopened"
+                        ) from cleanup_error
                 if same_source and old_camera is not None:
                     try:
                         old_camera.connect()
@@ -542,6 +563,7 @@ class HardwareIOExecutor:
                             "Failed to clean up replacement after old-camera disconnect failure: %s",
                             cleanup_error,
                         )
+                        self._camera_cleanup_pending.append(new_camera)
                     if not bool(getattr(old_camera, "is_connected", False)):
                         try:
                             old_camera.connect()

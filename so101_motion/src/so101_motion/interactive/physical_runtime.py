@@ -230,81 +230,9 @@ def _best_effort_opencv_camera_type():
 
 
 def _recovering_opencv_camera_type():
-    """Use LeRobot's camera API but reopen AVFoundation after sustained failure."""
+    from .camera_recovery import recovering_camera_type
 
-    import cv2
-    from lerobot.utils.errors import DeviceNotConnectedError
-
-    class RecoveringOpenCVCamera(_best_effort_opencv_camera_type()):
-        manages_own_recovery = True
-
-        def connect(self, warmup: bool = True) -> None:
-            # A missing video frame must not prevent the follower bus from
-            # connecting. The background loop continues recovery while the
-            # dashboard exposes the role-local camera error.
-            super().connect(warmup=False)
-
-        def _read_loop(self) -> None:
-            stop_event = self.stop_event
-            if stop_event is None:
-                raise RuntimeError(
-                    f"{self}: stop_event is not initialized before starting read loop"
-                )
-            failures = 0
-            recovery_delay_s = 0.5
-            while not stop_event.is_set():
-                try:
-                    raw_frame = self._read_from_hardware()
-                    processed = self._postprocess_image(raw_frame)
-                    captured_at = time.perf_counter()
-                    with self.frame_lock:
-                        self.latest_frame = processed
-                        self.latest_timestamp = captured_at
-                    self.new_frame_event.set()
-                    failures = 0
-                    recovery_delay_s = 0.5
-                except DeviceNotConnectedError:
-                    break
-                except Exception as exc:
-                    failures += 1
-                    if failures in {1, 5, 10}:
-                        LOGGER.warning(
-                            "%s wrist capture failure %d/10: %s",
-                            self,
-                            failures,
-                            exc,
-                        )
-                    if failures < 10:
-                        stop_event.wait(0.02)
-                        continue
-                    capture = self.videocapture
-                    if capture is not None:
-                        capture.release()
-                    self.videocapture = None
-                    stop_event.wait(recovery_delay_s)
-                    if stop_event.is_set():
-                        break
-                    try:
-                        replacement = cv2.VideoCapture(
-                            self.index_or_path, self.backend
-                        )
-                        if not replacement.isOpened():
-                            replacement.release()
-                            raise RuntimeError("AVFoundation reopen did not open")
-                        self.videocapture = replacement
-                        self._configure_capture_settings()
-                        LOGGER.warning(
-                            "Reopened %s after capture failure; torque unchanged; "
-                            "next repeated-failure backoff %.1f s",
-                            self,
-                            min(8.0, recovery_delay_s * 2.0),
-                        )
-                    except Exception as reopen_exc:
-                        LOGGER.warning("Could not reopen %s: %s", self, reopen_exc)
-                    failures = 0
-                    recovery_delay_s = min(8.0, recovery_delay_s * 2.0)
-
-    return RecoveringOpenCVCamera
+    return recovering_camera_type(_best_effort_opencv_camera_type())
 
 
 def _install_minimum_single_motor_retries(bus, minimum_retries: int) -> None:
