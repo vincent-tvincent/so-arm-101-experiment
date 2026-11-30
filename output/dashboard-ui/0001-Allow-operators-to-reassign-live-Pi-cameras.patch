@@ -1,0 +1,787 @@
+From 0bf55cf49713ceb9171650ed1819c7a4a0d38e49 Mon Sep 17 00:00:00 2001
+From: blue_lobster <vincent.pu@outlook.com>
+Date: Sun, 29 Nov 2026 18:40:24 -0800
+Subject: [PATCH] Allow operators to reassign live Pi cameras and explicitly
+ save the mapping
+
+---
+ docs/camera-recovery.md                       |  14 ++
+ python/soarm_station/camera.py                |  30 +++-
+ python/soarm_station/camera_mapping.py        | 150 ++++++++++++++++++
+ python/soarm_station/worker.py                |   3 +
+ .../soarm_station_system/dashboard_node.py    |  33 +++-
+ scripts/preview-dashboard.py                  |   5 +-
+ tests/test_camera_mapping.mjs                 |  10 ++
+ tests/test_camera_mapping.py                  | 125 +++++++++++++++
+ tests/test_camera_recovery.py                 |  16 ++
+ web/app.js                                    |  13 ++
+ web/camera-mapping.js                         | 114 +++++++++++++
+ web/index.html                                |  16 +-
+ web/styles.css                                |  15 ++
+ 13 files changed, 536 insertions(+), 8 deletions(-)
+ create mode 100644 python/soarm_station/camera_mapping.py
+ create mode 100644 tests/test_camera_mapping.mjs
+ create mode 100644 tests/test_camera_mapping.py
+ create mode 100644 web/camera-mapping.js
+
+diff --git a/docs/camera-recovery.md b/docs/camera-recovery.md
+index cf4799a..1a2896b 100644
+--- a/docs/camera-recovery.md
++++ b/docs/camera-recovery.md
+@@ -60,3 +60,17 @@ wrong decoded modes never encode/publish, setter failures remain visible, blocke
+ open/read/release owners are reaped before recovery, metadata/files remain bounded,
+ and another camera and mock arm keep running. Physical reconnect behavior is a
+ separate deployment check; no physical device is opened by these tests.
++
++## Assign cameras to views
++
++On the Operations page, open **Map cameras** below the feeds. Each selector
++shows the current view, capture port and Linux video node. **Refresh devices**
++picks up reconnected USB cameras. A saved port can appear as **Missing**.
++Selecting an occupied source swaps the two draft assignments.
++
++Choose **Apply temporarily** to switch capture sources for all Station clients
++and ROS subscribers. Check the images under the role labels. **Save to
++profile…** asks for confirmation before replacing the device fields in the
++Pi profile. **Use saved mapping** loads the saved assignments into the editor.
++Choose **Apply temporarily** to return to them immediately. Restarting the
++native runtime also loads the saved assignments.
+diff --git a/python/soarm_station/camera.py b/python/soarm_station/camera.py
+index 8e158a7..b07955a 100644
+--- a/python/soarm_station/camera.py
++++ b/python/soarm_station/camera.py
+@@ -156,6 +156,7 @@ class Camera:
+     def __init__(self,config,directory,lock_dir,*,_capture_target=_capture):
+         self.config=config;self.directory=Path(directory)/config['id'];self.directory.mkdir(parents=True,exist_ok=True)
+         self.lock_dir=lock_dir;self.latest={};self.error='';self.sequence=0
++        self.device_changed=threading.Event()
+         self.stop=threading.Event();self.lock=threading.RLock();self.process=None;self.restart_count=0
+         self.context=multiprocessing.get_context('spawn');self.capture_target=_capture_target
+         self.startup_timeout=self._seconds('startup_timeout_s',10.)
+@@ -165,6 +166,18 @@ class Camera:
+         self.state={'id':config['id'],'state':'STOPPED','ready':False,'requested_mode':requested_mode(config),
+             'negotiated_mode':{},'actual_mode':{},'setter_results':{},'warnings':[]}
+         self.thread=threading.Thread(target=self.run,daemon=True,name='camera-supervisor-'+config['id'])
++    def set_device(self,device):
++        with self.lock:
++            if self.config.get('device') == device:
++                return
++            self.config = {**self.config, 'device': device}
++            self.latest = {}
++            self.state = {'id':self.config['id'], 'state':'STARTING', 'ready':False,
++                          'requested_mode':requested_mode(self.config)}
++            self.error = ''
++            self.device_changed.set()
++            self.device_changed = threading.Event()
++
+     def _seconds(self,key,default):
+         value=self.config.get(key,default)
+         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not .05<=value<=300:
+@@ -184,8 +197,11 @@ class Camera:
+     def _supervise(self):
+         failures=0
+         while not self.stop.is_set():
++            with self.lock:
++                config = self.config
++                changed = self.device_changed
+             slot=LatestMetadata(self.context);child_stop=CaptureStop(self.context)
+-            process=self.context.Process(target=self.capture_target,args=(self.config,str(self.directory),self.lock_dir,
++            process=self.context.Process(target=self.capture_target,args=(config,str(self.directory),self.lock_dir,
+                 self.sequence,child_stop,slot,os.getpid()),daemon=True,name='camera-'+self.config['id'])
+             self.process=process
+             self._update(state='STARTING',ready=False,error='',capture_pid=None,negotiated_mode={},actual_mode={},
+@@ -193,10 +209,11 @@ class Camera:
+             started=time.monotonic();last_frame=started;seen_sequence=self.sequence;ready_since=None
+             try:
+                 process.start();self._update(capture_pid=process.pid)
+-                while not self.stop.is_set():
++                while not self.stop.is_set() and not changed.is_set():
+                     record=slot.read();current=time.monotonic()
+                     if record:
+                         with self.lock:
++                            if changed.is_set():break
+                             self.state={**self.state,**record};self.error=record.get('error','')
+                             if record.get('ready') and record.get('sequence',0)>seen_sequence:
+                                 seen_sequence=record['sequence'];self.sequence=max(self.sequence,seen_sequence)
+@@ -219,9 +236,12 @@ class Camera:
+                     self.stop.wait(.1);exited=not process.is_alive()
+                 if exited:process.close();self.process=None;self._update(capture_pid=None)
+             if self.stop.is_set():break
++            if changed.is_set():
++                failures=0
++                continue
+             failures=1 if ready_since is not None and time.monotonic()-ready_since>=2 else min(failures+1,16)
+             delay=min(self.retry_max,self.retry_initial*2**(failures-1))
+-            self.restart_count+=1;self._update(state='RECOVERING',ready=False,retry_delay_s=delay);self.stop.wait(delay)
++            self.restart_count+=1;self._update(state='RECOVERING',ready=False,retry_delay_s=delay);changed.wait(delay)
+         self._update(state='STOPPED' if self.process is None else 'RECOVERY_BLOCKED',ready=False)
+     def snapshot(self):
+         with self.lock:
+@@ -232,5 +252,7 @@ class Camera:
+             if not ready:result['path']=''
+             return result
+     def close(self):
+-        self.stop.set()
++        with self.lock:
++            self.stop.set()
++            self.device_changed.set()
+         if self.thread.ident is not None:self.thread.join(timeout=2.)
+diff --git a/python/soarm_station/camera_mapping.py b/python/soarm_station/camera_mapping.py
+new file mode 100644
+index 0000000..b7d1a8c
+--- /dev/null
++++ b/python/soarm_station/camera_mapping.py
+@@ -0,0 +1,150 @@
++"""Station-wide camera role assignment. Only an explicit save edits the profile."""
++import json
++import os
++import re
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++import yaml
++
++from .policy_common import PolicyError, revision
++
++
++def device_path(device):
++    # OpenCV also accepts a V4L2 index in older profiles.
++    return '/dev/video' + str(device) if isinstance(device, int) else device
++
++
++def capture_capability(node):
++    """Read udev's V4L capability probe without opening an active device."""
++    try:
++        number = node.stat().st_rdev
++        record = Path('/run/udev/data') / f'c{os.major(number)}:{os.minor(number)}'
++        for line in record.read_text(errors='replace').splitlines():
++            if line.startswith('E:ID_V4L_CAPABILITIES='):
++                return 'capture' in line.partition('=')[2].split(':')
++    except OSError:
++        pass
++    return None
++
++
++def capture_ports(configured):
++    """Prefer stable port links. Identical USB cameras can share a by-id link."""
++    ports = {}
++    nodes = set()
++    by_path = Path('/dev/v4l/by-path')
++    by_id = Path('/dev/v4l/by-id')
++    for source in [*sorted(configured), *sorted(by_path.glob('*-video-index0')), *sorted(by_id.glob('*-video-index0'))]:
++        path = Path(source)
++        node = path.resolve()
++        present = re.fullmatch(r'/dev/video\d+', str(node)) is not None and node.is_char_device()
++        if present:
++            capable = capture_capability(node)
++            if capable is False:
++                present = False
++            elif capable is None:
++                present = str(path) in configured or 'usb' in path.name.lower()
++        if str(path) not in configured and (not present or node in nodes):
++            continue
++        ports[str(path)] = {'device': str(path), 'available': present, 'node': node.name if present else ''}
++        if present:
++            nodes.add(node)
++    return list(ports.values())
++
++
++def profile_devices(document):
++    return {c['id']: device_path(c['device']) for c in document.get('cameras', []) if c.get('backend') != 'mock'}
++
++
++def save_devices(path, original, assignments):
++    """Replace just the device scalars, including in flow-style or commented YAML."""
++    source = original.decode('utf-8')
++    expected = yaml.safe_load(source)
++    cameras_node = dict((key.value, value) for key, value in yaml.compose(source).value)['cameras']
++    edits = []
++    for camera, node in zip(expected['cameras'], cameras_node.value, strict=True):
++        role = camera['id']
++        if role not in assignments or device_path(camera['device']) == assignments[role]:
++            continue
++        device = next((value for key, value in node.value if key.value == 'device'), None)
++        if not isinstance(device, yaml.ScalarNode):
++            raise ValueError('The profile needs an explicit device field for each physical camera.')
++        edits.append((device.start_mark.index, device.end_mark.index, json.dumps(assignments[role])))
++        camera['device'] = assignments[role]
++    for start, end, replacement in sorted(edits, reverse=True):
++        source = source[:start] + replacement + source[end:]
++    if yaml.safe_load(source) != expected:
++        raise ValueError('Cannot edit these YAML device assignments independently.')
++    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.camera-profile-', delete=False) as output:
++        temporary = Path(output.name)
++        try:
++            os.fchmod(output.fileno(), path.stat().st_mode & 0o777)
++            output.write(source.encode('utf-8'))
++            output.flush()
++            os.fsync(output.fileno())
++            if path.read_bytes() != original:
++                raise PolicyError('STALE_MAPPING', 'The profile changed. Refresh camera mapping.', 409)
++            os.replace(temporary, path)
++        finally:
++            temporary.unlink(missing_ok=True)
++
++
++class CameraMapping:
++    def __init__(self, runtime):
++        self.runtime = runtime
++        self.lock = threading.Lock()
++        self.generation = 0
++
++    def request(self, body=None):
++        with self.lock:
++            path = Path(self.runtime.config['_path'])
++            original = path.read_bytes()
++            saved = profile_devices(yaml.safe_load(original))
++            physical = {role: camera for role, camera in self.runtime.cameras.items()
++                        if camera.config.get('backend') != 'mock'}
++            active = {role: device_path(camera.config['device']) for role, camera in physical.items()}
++            if saved.keys() != active.keys():
++                raise PolicyError('PROFILE_CHANGED', 'Camera roles changed on disk. Reload the station profile.', 409)
++            ports = capture_ports(set(active.values()) | set(saved.values()))
++            version = revision([self.runtime.boot, self.generation, revision(original)])
++            changes = {}
++            if body is not None:
++                if body.get('revision') != version:
++                    raise PolicyError('STALE_MAPPING', 'The mapping changed. Refresh before applying edits.', 409)
++                action = body.get('action')
++                if action == 'apply':
++                    selected = body.get('assignments')
++                    if not isinstance(selected, dict) or selected.keys() != active.keys():
++                        raise ValueError('Choose one source for every physical camera role.')
++                    allowed = {port['device'] for port in ports}
++                    if any(not isinstance(source, str) or source not in allowed for source in selected.values()):
++                        raise ValueError('Unknown camera source. Refresh the device list.')
++                    if len({Path(source).resolve() for source in selected.values()}) != len(selected):
++                        raise ValueError('Each source can be assigned to only one camera role.')
++                    if selected != active:
++                        # Policy admission holds this same lock when it claims camera inputs.
++                        with self.runtime.policy_runtime.lock:
++                            for arm in self.runtime.arms.values():
++                                with arm.lock:
++                                    if arm.op and arm.op.get('operation_type') == 'MODEL':
++                                        raise PolicyError('CAMERAS_IN_USE', 'End the running policy before remapping cameras.', 409)
++                            for role, source in selected.items():
++                                if active[role] != source:
++                                    changes[role] = time.time_ns()
++                                    physical[role].set_device(source)
++                        active = dict(selected)
++                        self.generation += 1
++                elif action == 'save':
++                    if body.get('assignments') != active:
++                        raise ValueError('Apply the draft and review the feeds before saving.')
++                    if active != saved:
++                        save_devices(path, original, active)
++                        original = path.read_bytes()
++                        saved = dict(active)
++                else:
++                    raise ValueError('Unknown camera mapping action.')
++                version = revision([self.runtime.boot, self.generation, revision(original)])
++            return {'revision': version, 'changed_at_ns': changes, 'active': active, 'saved': saved, 'sources': ports,
++                    'labels': {role: camera.config.get('label', role) for role, camera in physical.items()}}
+diff --git a/python/soarm_station/worker.py b/python/soarm_station/worker.py
+index c80be35..3146d18 100644
+--- a/python/soarm_station/worker.py
++++ b/python/soarm_station/worker.py
+@@ -9,6 +9,7 @@ from dataclasses import dataclass,field
+ from .config import load
+ from .control import ArmController,uid
+ from .camera import Camera
++from .camera_mapping import CameraMapping
+ from .ipc import receive,send
+ from .hardware import DeviceLock
+ from .policy_runtime import PolicyRuntime
+@@ -76,6 +77,7 @@ class Runtime:
+         self.manual_models = {a['id']:ManualControl(a) for a in c['arms']}
+         self.manual_locks = {arm_id:threading.Lock() for arm_id in self.manual_models}
+         self.policy_runtime=PolicyRuntime(self)
++        self.camera_mapping=CameraMapping(self)
+         self.recovery_stop=threading.Event()
+         self.recovery=threading.Thread(target=self.recover,daemon=True)
+     def start(self):
+@@ -118,6 +120,7 @@ class Runtime:
+             return ControlOwnerBinding(arm,arm.session,arm.principal,op['operation_id'])
+     def call(self,r):
+         op=r['op']
++        if op=='camera_mapping':return self.camera_mapping.request(r.get('change'))
+         if op=='policy_capabilities':return {'runtime_boot_id':self.boot,'local_prepare':True,'remote_inspect':True}
+         if op=='policy_runtime':return self.policy_runtime.snapshot()
+         if op=='policy_job':return self.policy_runtime.job(r['job_id'])
+diff --git a/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py b/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
+index 5b7313c..05098cc 100644
+--- a/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
++++ b/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
+@@ -30,11 +30,12 @@ from soarm_station.leader_gateway import LeaderHostRegistry,native_start_state
+ from soarm_station.policy_manager import PolicyManager
+ from soarm_station.policy_http import mount_policy_routes
+ from soarm_station.ipc import Client
++from soarm_station.policy_common import PolicyError
+ from soarm_station.readiness import project_readiness
+ from soarm_station.http_operations import OperationRequests,RequestConflict
+ from soarm_station.browser_leader_profiles import mount_browser_leader_routes
+ 
+-ASSET_NAMES=frozenset(('app.js','graph.js','transport.js','styles.css','camera-layout.js','payload-model.js','manual-panel.js','browser-leader-panel.js','leader-serial.js','gamepad-panel.js','gamepad-input.js','fk-view.js','policy-management.js','policy-management.css','policy-draft.js','policy-api.js','yaml-vendor.js','LICENSE-yaml.txt'))
++ASSET_NAMES=frozenset(('app.js','graph.js','transport.js','styles.css','camera-layout.js','camera-mapping.js','payload-model.js','manual-panel.js','browser-leader-panel.js','leader-serial.js','gamepad-panel.js','gamepad-input.js','fk-view.js','policy-management.js','policy-management.css','policy-draft.js','policy-api.js','yaml-vendor.js','LICENSE-yaml.txt'))
+ 
+ def asdict(m):return dict(message_to_ordereddict(m))
+ def telemetry_view(config,upload):
+@@ -92,7 +93,7 @@ class DashboardNode(BaseNode):
+     def __init__(self):
+         super().__init__('dashboard_node');self.states={};self.inference={};self.joints={};self.images={};self.events=[];self.upload={};self.workflows={};self.decisions=[];self.goals={};self.stopping=False
+         self.motor_records={};self.motor_record_errors={};self.public_resources=resources(self.config)
+-        self.component_diagnostics={};self.readiness_receipts={}
++        self.camera_cutoffs={};self.component_diagnostics={};self.readiness_receipts={}
+         self.policy_manager=PolicyManager(self.config,resources=lambda:self.public_resources,bridge=Client(self.config['socket']))
+         self.subscription_activity=SubscriptionActivity()
+         rpc_provider=RpcTraceClient(rpc_trace_socket(self.config)) if self.config.get('rpc_trace',{}).get('enabled',True) else None
+@@ -131,6 +132,7 @@ class DashboardNode(BaseNode):
+         else:self.readiness_receipts.pop(key,None)
+     def receive_image(self,name,message):
+         stamp=message.header.stamp.sec*10**9+message.header.stamp.nanosec
++        if stamp < self.camera_cutoffs.get(name, 0):return
+         self.images[name]=(bytes(message.data),stamp)
+         # Readiness is about new source frames, not repeated cached publications.
+         self.source_receipt('image:'+name,message.header.stamp)
+@@ -167,6 +169,33 @@ class DashboardNode(BaseNode):
+         app.router.add_post('/api/workflows',self.start_workflow);app.router.add_get('/api/cameras/{id}.jpg',self.image)
+         app.router.add_get('/ws/control',self.control);app.router.add_get('/ws/camera/{id}',self.camera_stream)
+         app.router.add_get('/assets/{file}',self.asset)
++        async def camera_mapping(request):
++            change = None
++            if request.method == 'POST':
++                change = await request.json()
++                if not isinstance(change, dict):
++                    raise ValueError('Camera mapping change must be an object.')
++            def query():
++                client = Client(self.config['socket'])
++                try:
++                    return client.call('camera_mapping', change=change)
++                finally:
++                    client.close()
++            try:
++                result = await asyncio.to_thread(query)
++            except PolicyError as exc:
++                return web.Response(text=exc.message, status=exc.status)
++            except (OSError, EOFError):
++                raise web.HTTPServiceUnavailable(text='Camera owner is unavailable.')
++            for role, cutoff in result.get('changed_at_ns', {}).items():
++                self.camera_cutoffs[role] = max(self.camera_cutoffs.get(role, 0), cutoff)
++                # Keep any first frame that already arrived from the replacement.
++                if self.images.get(role, (None, 0))[1] < cutoff:
++                    self.images.pop(role, None)
++                    self.readiness_receipts.pop('image:'+role, None)
++            return web.json_response(result, headers={'Cache-Control':'no-store'})
++        app.router.add_get('/api/camera-mapping', camera_mapping)
++        app.router.add_post('/api/camera-mapping', camera_mapping)
+         app.router.add_get('/api/resources',self.api_resources)
+         app.router.add_get('/api/graph',self.graph_status);app.router.add_get('/api/v1/ros/graph',self.graph_status)
+         app.router.add_post('/api/graph/sample',self.graph_sample);app.router.add_post('/api/v1/ros/sample',self.graph_sample)
+diff --git a/scripts/preview-dashboard.py b/scripts/preview-dashboard.py
+index b4f707f..ddee802 100644
+--- a/scripts/preview-dashboard.py
++++ b/scripts/preview-dashboard.py
+@@ -21,7 +21,7 @@ from aiohttp import web
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ HOST, PORT = "127.0.0.1", 8767
+-ASSETS = {"app.js", "graph.js", "transport.js", "styles.css", "camera-layout.js", "payload-model.js", "manual-panel.js", "browser-leader-panel.js", "leader-serial.js", "gamepad-panel.js", "gamepad-input.js", "fk-view.js",
++ASSETS = {"app.js", "graph.js", "transport.js", "styles.css", "camera-layout.js", "camera-mapping.js", "payload-model.js", "manual-panel.js", "browser-leader-panel.js", "leader-serial.js", "gamepad-panel.js", "gamepad-input.js", "fk-view.js",
+           "policy-management.js", "policy-management.css", "policy-api.js", "policy-draft.js", "yaml-vendor.js", "LICENSE-yaml.txt"}
+ 
+ 
+@@ -361,6 +361,9 @@ def build_app(preview):
+             with profile_store.lock:profile_root.cleanup()
+         await asyncio.to_thread(close)
+     app.on_cleanup.append(close_profiles)
++    async def camera_mapping(_):
++        return preview.response({'active':{}, 'saved':{}, 'labels':{}, 'sources':[], 'revision':'preview'})
++    app.router.add_get('/api/camera-mapping', camera_mapping)
+     async def input_hosts(_): return preview.response({'hosts':[]})
+     app.router.add_get('/api/input-hosts',input_hosts)
+     return app
+diff --git a/tests/test_camera_mapping.mjs b/tests/test_camera_mapping.mjs
+new file mode 100644
+index 0000000..da623d6
+--- /dev/null
++++ b/tests/test_camera_mapping.mjs
+@@ -0,0 +1,10 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { assignSource } from '../web/camera-mapping.js';
++
++test('selecting an occupied camera swaps both roles without changing the original', () => {
++  const before = { forward: 'gone', overview: 'usb1', wrist: 'usb2' };
++  assert.deepEqual(assignSource(before, 'overview', 'usb2'), { forward: 'gone', overview: 'usb2', wrist: 'usb1' });
++  assert.deepEqual(assignSource(before, 'forward', 'usb3'), { ...before, forward: 'usb3' });
++  assert.equal(before.overview, 'usb1');
++});
+diff --git a/tests/test_camera_mapping.py b/tests/test_camera_mapping.py
+new file mode 100644
+index 0000000..3eba1d7
+--- /dev/null
++++ b/tests/test_camera_mapping.py
+@@ -0,0 +1,125 @@
++import threading
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import yaml
++
++from soarm_station.camera_mapping import CameraMapping
++from soarm_station.policy_common import PolicyError
++
++
++class Source:
++    def __init__(self, role, device):
++        self.config = {'id':role, 'device':device}
++        self.changes = []
++
++    def set_device(self, device):
++        if self.config['device'] != device:
++            self.changes.append(device)
++            self.config['device'] = device
++
++
++@pytest.fixture
++def station(tmp_path, monkeypatch):
++    path = tmp_path / 'profile.yaml'
++    path.write_text('# Station profile\ncameras:\n  - {id: forward, device: /ports/F, fps: 30} # forward\n'
++                    '  - {id: wrist, device: /ports/W}\n  - {id: sim, backend: mock}\narms: []\n')
++    sources = {'forward':Source('forward','/ports/F'), 'wrist':Source('wrist','/ports/W')}
++    ports = [{'device':p, 'node':'', 'available':p != '/ports/F'} for p in ['/ports/F','/ports/W','/ports/new']]
++    monkeypatch.setattr('soarm_station.camera_mapping.capture_ports', lambda _: ports)
++    arm = SimpleNamespace(lock=threading.Lock(), op=None)
++    runtime = SimpleNamespace(config={'_path':str(path)}, cameras=sources, boot='boot1',
++                              arms={'arm':arm}, policy_runtime=SimpleNamespace(lock=threading.Lock()))
++    return CameraMapping(runtime), path
++
++
++def change(mapping, state, action, assignments):
++    return mapping.request({'revision':state['revision'], 'action':action, 'assignments':assignments})
++
++
++def test_apply_and_save_are_separate_and_surgical(station):
++    mapping, path = station
++    original = path.read_bytes()
++    first = mapping.request()
++    swapped = {'forward':'/ports/W', 'wrist':'/ports/new'}
++    temporary = change(mapping, first, 'apply', swapped)
++    assert temporary['active'] == swapped and temporary['saved'] == first['active']
++    assert path.read_bytes() == original
++    with pytest.raises(PolicyError, match='Refresh'):
++        change(mapping, first, 'save', swapped)
++    with pytest.raises(ValueError, match='Apply'):
++        change(mapping, temporary, 'save', first['active'])
++    change(mapping, temporary, 'save', swapped)
++    assert mapping.request()['saved'] == swapped
++    assert path.read_text() == original.decode().replace('/ports/F','"/ports/W"').replace('device: /ports/W','device: "/ports/new"')
++    assert yaml.safe_load(path.read_text())['cameras'][0]['fps'] == 30
++
++
++@pytest.mark.parametrize('invalid', [
++    {'forward':'/ports/W','wrist':'/ports/W'}, {'forward':'/ports/F'},
++    {'forward':'/etc/passwd','wrist':'/ports/W'}, {'forward':None,'wrist':'/ports/W'},
++])
++def test_invalid_draft_never_switches_one_role(station, invalid):
++    mapping, _ = station
++    old = mapping.request()
++    with pytest.raises(ValueError):
++        change(mapping, old, 'apply', invalid)
++    assert mapping.request() == old
++
++
++def test_external_profile_edit_and_policy_use(station):
++    mapping, path = station
++    old = mapping.request()
++    path.write_text(path.read_text() + '# operator edit\n')
++    with pytest.raises(PolicyError, match='Refresh'):
++        change(mapping, old, 'apply', old['active'])
++    first = mapping.request()
++    mapping.runtime.arms['arm'].op = {'operation_type':'MODEL'}
++    with pytest.raises(PolicyError, match='running policy'):
++        change(mapping, first, 'apply', {'forward':'/ports/new', 'wrist':'/ports/W'})
++    assert mapping.request() == first
++
++
++def test_legacy_index_survives_saving_another_role(station):
++    mapping, path = station
++    path.write_text(path.read_text().replace('/ports/F', '0'))
++    mapping.runtime.cameras['forward'].config['device'] = 0
++    import soarm_station.camera_mapping as module
++    from unittest.mock import patch
++    def inventory(configured):
++        return [{'device':p, 'node':'', 'available':True} for p in configured | {'/ports/new'}]
++    with patch.object(module, 'capture_ports', inventory):
++        first = mapping.request()
++        selected = dict(first['active'], wrist='/ports/new')
++        current = change(mapping, first, 'apply', selected)
++        change(mapping, current, 'save', selected)
++    assert yaml.safe_load(path.read_text())['cameras'][0]['device'] == 0
++
++
++def test_detect_new_index_zero_ports_without_listing_aliases_twice(tmp_path, monkeypatch):
++    from soarm_station.camera_mapping import capture_ports
++    paths = tmp_path/'by-path'
++    ids = tmp_path/'by-id'
++    paths.mkdir()
++    ids.mkdir()
++    known = paths/'usb-one-video-index0'
++    new = paths/'usb-two-video-index0'
++    missing = paths/'unplugged-video-index0'
++    known.symlink_to('/dev/video8')
++    new.symlink_to('/dev/video11')
++    (paths/'usb-two-video-index1').symlink_to('/dev/video12')
++    (ids/'shared-serial-video-index0').symlink_to('/dev/video11')
++    (paths/'platform-codec-video-index0').symlink_to('/dev/video19')
++    (paths/'platform-pisp-video-index0').symlink_to('/dev/video28')
++    monkeypatch.setattr('soarm_station.camera_mapping.capture_capability',
++                        lambda node: node.name not in ('video19', 'video28'))
++    glob = Path.glob
++    def links(path, pattern):
++        directory = {'/dev/v4l/by-path':paths, '/dev/v4l/by-id':ids}.get(str(path), path)
++        return glob(directory, pattern)
++    monkeypatch.setattr(Path, 'glob', links)
++    monkeypatch.setattr(Path, 'is_char_device', lambda path: path.name in ('video8','video11','video12','video19','video28'))
++    ports = {item['device']:item for item in capture_ports({str(known),str(missing)})}
++    assert set(ports) == {str(known),str(missing),str(new)}
++    assert ports[str(new)]['available'] and not ports[str(missing)]['available']
+diff --git a/tests/test_camera_recovery.py b/tests/test_camera_recovery.py
+index 995dde5..9a5a3e8 100644
+--- a/tests/test_camera_recovery.py
++++ b/tests/test_camera_recovery.py
+@@ -219,3 +219,19 @@ def test_worker_death_terminates_its_capture_owner(tmp_path):
+         if parent.is_alive():parent.kill();parent.join(2)
+         if child_pid and not child_exited():os.kill(child_pid,signal.SIGKILL)
+         reader.close();parent.close()
++
++
++def test_reassign_retires_capture_and_returns_fresh_sequence(tmp_path):
++    cam = camera(tmp_path)
++    cam.start()
++    try:
++        wait_for(lambda: cam.snapshot()['ready'])
++        old = cam.snapshot()
++        cam.set_device('/synthetic/replacement')
++        assert not cam.snapshot()['path']
++        wait_for(lambda: cam.snapshot()['ready'] and cam.snapshot()['capture_pid'] != old['capture_pid'])
++        assert cam.snapshot()['sequence'] > old['sequence']
++        with pytest.raises(ProcessLookupError):
++            os.kill(old['capture_pid'], 0)
++    finally:
++        cam.close()
+diff --git a/web/app.js b/web/app.js
+index bd74915..4f3e505 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -7,6 +7,7 @@ import {
+   moveStep,
+   getJson,
+ } from "./payload-model.js";
++import { mountCameraMapping } from "./camera-mapping.js";
+ import { StationClient } from "./transport.js";
+ import { GraphExplorer } from "./graph.js";
+ import { ManualPanel } from "./manual-panel.js";
+@@ -153,6 +154,17 @@ const client = new StationClient({
+   onOperation: operationChanged,
+   onError: showError,
+ });
++const cameraMapping = mountCameraMapping(client, (roles) => {
++  for (const role of roles) {
++    const view = cameraFrames.get(role);
++    if (!view) continue;
++    view.fig.classList.remove("has-frame", "stale");
++    view.img.removeAttribute("src");
++    view.lastFrameAt = view.lastAt = view.frames = 0;
++    view.fps = null;
++    view.status.textContent = "Waiting for frames";
++  }
++});
+ window.addEventListener("pagehide", () => client.disconnect());
+ function notice(message, error = false) {
+   text("notice", message);
+@@ -188,6 +200,7 @@ function connection(info) {
+   // The graph endpoint checks its own freshness; explicit disconnect still pauses it.
+   graph?.setConnected(connected || phase === "degraded");
+   policies?.setConnected(connected);
++  cameraMapping.setConnected(connected);
+   $("disconnect").hidden = false;
+   $("disconnect").disabled = phase === "connecting";
+   $("disconnect").textContent = connected ? "Disconnect" : "Reconnect";
+diff --git a/web/camera-mapping.js b/web/camera-mapping.js
+new file mode 100644
+index 0000000..8569433
+--- /dev/null
++++ b/web/camera-mapping.js
+@@ -0,0 +1,114 @@
++export function assignSource(draft, role, device) {
++  const updated = { ...draft };
++  const previousRole = Object.keys(draft).find((key) => draft[key] === device);
++  if (previousRole) updated[previousRole] = draft[role];
++  updated[role] = device;
++  return updated;
++}
++
++function sameMapping(left, right) {
++  return Object.keys(left).every((role) => left[role] === right[role]);
++}
++
++export function mountCameraMapping(client, resetViews) {
++  const byId = (suffix) => document.getElementById('camera-map-' + suffix);
++  const toggle = byId('toggle'), panel = byId('panel'), roles = byId('roles');
++  const apply = byId('apply'), save = byId('save'), revert = byId('revert');
++  const refresh = byId('refresh'), status = byId('status');
++  let state = null, draft = {}, busy = false, online = false, epoch = 0;
++
++  function controls() {
++    const editable = online && !busy && state && Object.keys(draft).length > 0;
++    const dirty = state && !sameMapping(draft, state.active);
++    toggle.disabled = !online;
++    refresh.disabled = busy || !online;
++    apply.disabled = !editable || !dirty;
++    revert.disabled = !editable || sameMapping(draft, state.saved);
++    save.disabled = !editable || dirty || sameMapping(state.active, state.saved);
++    for (const select of roles.querySelectorAll('select')) select.disabled = !editable;
++  }
++
++  function draw() {
++    roles.replaceChildren();
++    for (const [role, device] of Object.entries(draft)) {
++      const label = document.createElement('label');
++      label.textContent = state.labels[role] || role;
++      const select = document.createElement('select');
++      for (const source of state.sources) {
++        const path = source.device;
++        const short = path.split('/').pop().replace(/^platform-/, '').replace(/-video-index0$/, '');
++        const current = Object.keys(state.active).find((key) => state.active[key] === path);
++        const view = current ? (state.labels[current] || current) : 'Unassigned';
++        const option = new Option(view + ' · ' + short + ' · ' + (source.available ? source.node : 'Missing'), path);
++        option.title = path;
++        select.add(option);
++      }
++      select.value = device;
++      select.onchange = () => {
++        draft = assignSource(draft, role, select.value);
++        for (const other of roles.querySelectorAll('select')) other.value = draft[other.dataset.role];
++        status.textContent = 'Draft updated. Apply to switch the live feeds.';
++        controls();
++      };
++      select.dataset.role = role;
++      label.append(select);
++      roles.append(label);
++    }
++    controls();
++  }
++
++  async function request(action) {
++    if (busy || !online) return;
++    const ticket = ++epoch;
++    busy = true;
++    controls();
++    status.textContent = action === 'save' ? 'Saving camera profile…' : action ? 'Switching camera sources…' : 'Checking Pi capture devices…';
++    try {
++      const body = action ? { action, assignments: draft, revision: state.revision } : undefined;
++      const next = await client.request('/api/camera-mapping', body);
++      if (ticket !== epoch) return;
++      resetViews(Object.keys(next.changed_at_ns || {}));
++      state = next;
++      draft = { ...state.active };
++      draw();
++      if (!Object.keys(draft).length) status.textContent = 'No physical camera roles are configured.';
++      else if (action === 'save') status.textContent = 'Camera profile saved on the Pi.';
++      else if (!sameMapping(state.active, state.saved)) status.textContent = 'Temporary mapping is live. Check the feeds, then save to keep it after restart.';
++      else status.textContent = 'The live mapping matches the saved profile.';
++    } catch (error) {
++      if (ticket !== epoch) return;
++      status.textContent = error.message + ' Refresh devices to check the current mapping.';
++      state = null;
++      draft = {};
++      draw();
++    } finally {
++      if (ticket === epoch) { busy = false; controls(); }
++    }
++  }
++
++  toggle.onclick = () => {
++    panel.hidden = !panel.hidden;
++    toggle.setAttribute('aria-expanded', String(!panel.hidden));
++    if (!panel.hidden) request();
++  };
++  refresh.onclick = () => request();
++  apply.onclick = () => request('apply');
++  revert.onclick = () => {
++    draft = { ...state.saved };
++    draw();
++    status.textContent = 'Saved assignments selected. Apply to switch the live feeds.';
++  };
++  save.onclick = () => {
++    if (window.confirm('Overwrite the camera assignments in the Pi profile with the current live mapping?')) request('save');
++  };
++  controls();
++  return { setConnected(value) {
++    if (online === value) return;
++    online = value;
++    if (!online) {
++      ++epoch; busy = false; state = null; draft = {}; draw();
++      status.textContent = 'Reconnect to edit camera mapping.';
++    } else if (!panel.hidden) request();
++    controls();
++  } };
++}
+diff --git a/web/index.html b/web/index.html
+index 81e0f2b..0f0e6ac 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -83,8 +83,22 @@
+             </div>
+             <div class="camera-footnote">
+               <span id="camera-count">No camera feeds</span
+-              ><span>Fit · original aspect ratio</span>
++              ><button id="camera-map-toggle" type="button" class="text-button" aria-expanded="false" aria-controls="camera-map-panel">Map cameras</button>
+             </div>
++            <section id="camera-map-panel" class="camera-map-panel" hidden aria-labelledby="camera-map-heading">
++              <div class="section-heading">
++                <h3 id="camera-map-heading">Camera mapping</h3>
++                <button id="camera-map-refresh" type="button">Refresh devices</button>
++              </div>
++              <p>Choose a Pi capture source for each view. Apply to check the live feeds before saving.</p>
++              <div id="camera-map-roles"></div>
++              <div class="camera-map-actions">
++                <button id="camera-map-apply" class="primary" type="button" disabled>Apply temporarily</button>
++                <button id="camera-map-revert" type="button" disabled>Use saved mapping</button>
++                <button id="camera-map-save" type="button" disabled>Save to profile…</button>
++              </div>
++              <p id="camera-map-status" role="status" aria-live="polite"></p>
++            </section>
+           </section>
+           <aside class="operation-panel">
+             <div class="section-heading">
+diff --git a/web/styles.css b/web/styles.css
+index 2095078..b42627b 100644
+--- a/web/styles.css
++++ b/web/styles.css
+@@ -2209,3 +2209,18 @@ kbd {
+   #app:not([data-view="operations"]) { height:auto; min-height:100dvh; }
+   #app:not([data-view="operations"]) .page { overflow:visible; }
+ }
++
++.camera-map-panel {
++  border-top: 1px solid var(--line);
++  padding: 10px 0;
++  overflow: auto;
++  flex: 0 1 auto;
++}
++.camera-map-panel h3 { margin: 0; font-size: 15px; }
++.camera-map-panel p { margin: 6px 0; font-size: 12px; color: var(--muted); }
++#camera-map-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }
++#camera-map-roles label { display: grid; gap: 4px; font-size: 12px; font-weight: 600; min-width: 0; }
++#camera-map-roles select { width: 100%; min-width: 0; }
++.camera-map-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
++.camera-footnote { align-items: center; }
++.camera-frame:not(.has-frame) img { visibility: hidden; }
+-- 
+2.33.0
+

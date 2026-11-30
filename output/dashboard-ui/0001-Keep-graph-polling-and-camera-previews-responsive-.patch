@@ -1,0 +1,410 @@
+From 8fd92235e14836a628c2edcfaefc1b90eb3ee439 Mon Sep 17 00:00:00 2001
+From: blue_lobster <vincent.pu@outlook.com>
+Date: Sun, 29 Nov 2026 19:05:07 -0800
+Subject: [PATCH] Keep graph polling and camera previews responsive on relayed
+ connections
+
+---
+ docs/camera-recovery.md                       | 11 +++++
+ docs/dashboard-ui.md                          |  2 +
+ python/soarm_station/web_streams.py           | 43 +++++++++++++++++--
+ .../soarm_station_system/dashboard_node.py    | 12 +++++-
+ scripts/preview-dashboard.py                  |  9 +++-
+ tests/test_camera_streams.py                  | 35 +++++++++++++--
+ tests/test_dashboard_routes.py                |  7 ++-
+ tests/test_dashboard_transport.mjs            |  5 ++-
+ web/app.js                                    | 24 ++++++++++-
+ web/graph.js                                  |  1 +
+ web/transport.js                              | 11 ++++-
+ 11 files changed, 144 insertions(+), 16 deletions(-)
+
+diff --git a/docs/camera-recovery.md b/docs/camera-recovery.md
+index 1a2896b..0580267 100644
+--- a/docs/camera-recovery.md
++++ b/docs/camera-recovery.md
+@@ -74,3 +74,14 @@ profile…** asks for confirmation before replacing the device fields in the
+ Pi profile. **Use saved mapping** loads the saved assignments into the editor.
+ Choose **Apply temporarily** to return to them immediately. Restarting the
+ native runtime also loads the saved assignments.
++
++## Browser delivery on a slow link
++
++The dashboard uses `?delivery=latest` on each camera WebSocket. It requests a
++new frame after decoding the previous one. The server samples the latest JPEG
++at that point, so skipped capture frames do not build up in the viewer's queue.
++A decode acknowledgment taking more than 250 ms switches that viewer to a
++half-resolution JPEG preview for frames above 12 KB. Eight consecutive replies
++under 120 ms restore full detail. Capture, camera mapping and recording continue
++at their configured settings. Other WebSocket clients can retain the original
++continuous JPEG stream by omitting the query parameter.
+diff --git a/docs/dashboard-ui.md b/docs/dashboard-ui.md
+index d524651..12afe9c 100644
+--- a/docs/dashboard-ui.md
++++ b/docs/dashboard-ui.md
+@@ -152,6 +152,8 @@ traced endpoint's phase counter, independently of status/feedback.
+ Every topic and action block retains its activity history plot. Unknown,
+ blocked, idle and observed-active states are distinct.
+ 
++Graph snapshots use HTTP compression when offered by the viewer. The read-only graph request has a 15-second timeout. The graph releases the browser’s camera streams while visible. Returning to Operations opens fresh camera streams.
++
+ A renewable 12-second browser lease keeps shared observations alive, with
+ renewal approximately every four seconds. Renewing does not recreate
+ subscriptions, reset counters or interrupt observation. Turning Live flow off,
+diff --git a/python/soarm_station/web_streams.py b/python/soarm_station/web_streams.py
+index 396a248..beb5043 100644
+--- a/python/soarm_station/web_streams.py
++++ b/python/soarm_station/web_streams.py
+@@ -4,6 +4,19 @@ import asyncio
+ from aiohttp import web,WSMsgType
+ 
+ 
++def compact_preview(data):
++    """Encode a smaller copy for this viewer. Native frames retain their original resolution."""
++    if len(data) < 12000:
++        return data
++    import cv2
++    import numpy as np
++    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
++    if frame is None:
++        return data
++    ok, preview = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
++    return preview.tobytes() if ok and preview.nbytes < len(data) else data
++
++
+ async def stream_camera_frames(request,get_frame,stopping,*,fps=30,heartbeat=10,
+                                send_timeout=2.,close_timeout=1.):
+     """Stream the existing (JPEG bytes, source identity) cache; never open a camera.
+@@ -18,21 +31,43 @@ async def stream_camera_frames(request,get_frame,stopping,*,fps=30,heartbeat=10,
+                              heartbeat=heartbeat,compress=False)
+     await ws.prepare(request)
+ 
++    paced = getattr(request, 'query', {}).get('delivery') == 'latest'
++    ready_for_frame = True
++    compact = False
++    fast_replies = 0
++    sent_at = None
++    clock = asyncio.get_running_loop().time
++
+     async def receive_control():
++        nonlocal ready_for_frame, compact, fast_replies, sent_at
+         while not ws.closed:
+             message=await ws.receive()
+             if message.type in (WSMsgType.CLOSE,WSMsgType.CLOSING,WSMsgType.CLOSED,WSMsgType.ERROR):
+                 return
+-            # PING/PONG are handled by aiohttp autoping. This camera endpoint
+-            # has no application input; discard bounded unsolicited messages.
++            if (paced and message.type == WSMsgType.TEXT and message.data == 'next'
++                    and sent_at is not None):
++                turnaround = clock() - sent_at
++                fast_replies = fast_replies + 1 if turnaround < .12 else 0
++                if turnaround > .25:
++                    compact = True
++                elif fast_replies >= 8:
++                    compact = False
++                sent_at = None
++                ready_for_frame = True
+ 
+     receiver=asyncio.create_task(receive_control())
+     last=None
+     try:
+         while not ws.closed and not stopping() and not receiver.done():
+-            frame=get_frame()
++            frame=get_frame() if ready_for_frame else None
+             if frame and frame[1]!=last:
+-                await asyncio.wait_for(ws.send_bytes(frame[0],compress=0),timeout=send_timeout)
++                data = frame[0]
++                if paced:
++                    if compact:
++                        data = await asyncio.to_thread(compact_preview, data)
++                    ready_for_frame = False
++                    sent_at = clock()
++                await asyncio.wait_for(ws.send_bytes(data,compress=0),timeout=send_timeout)
+                 last=frame[1]
+             await asyncio.wait((receiver,),timeout=1/fps)
+     except (ConnectionError,asyncio.TimeoutError):
+diff --git a/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py b/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
+index 05098cc..b7a1098 100644
+--- a/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
++++ b/ros2_ws/src/soarm_station_system/soarm_station_system/dashboard_node.py
+@@ -66,6 +66,14 @@ async def resolved(f,timeout=5):
+         await asyncio.sleep(.005)
+     return f.result()
+ 
++async def snapshot_response(snapshot):
++    body = await asyncio.to_thread(lambda: json.dumps(snapshot(), separators=(',', ':')))
++    response = web.Response(text=body, content_type='application/json', zlib_executor_size=8192,
++                            headers={'Cache-Control':'no-store', 'Vary':'Accept-Encoding'})
++    response.enable_compression()
++    return response
++
++
+ async def bind_control_owner(socket_path,binding):
+     """Keep an operation-scoped native connection alive for the WebSocket.
+ 
+@@ -258,7 +266,7 @@ class DashboardNode(BaseNode):
+             for arm in value['arms']:arm['profile_ids']=[p['id'] for p in value['profiles'] if p.get('arm_id')==arm['id']]
+         return value
+     async def api_resources(self,request):return web.json_response(await asyncio.to_thread(self.resource_view))
+-    async def graph_status(self,request):return web.json_response(self.graph_observer.snapshot(),headers={'Cache-Control':'no-store'})
++    async def graph_status(self,request):return await snapshot_response(self.graph_observer.snapshot)
+     async def graph_sample(self,request):
+         body=await request.json()
+         if not isinstance(body,dict):raise ValueError('JSON object required')
+@@ -275,7 +283,7 @@ class DashboardNode(BaseNode):
+         'readiness':project_readiness(self.config,dict(self.states),dict(self.readiness_receipts),dict(self.component_diagnostics),
+             self.leader_registry.snapshot()['hosts'] if hasattr(self,'leader_registry') else [],time.monotonic()),
+         'motor_status':render_motors(self.config,dict(self.motor_records),dict(self.joints),dict(self.states),time.time_ns(),dict(self.motor_record_errors)),'device_id':self.config['device_id'],'arms':dict(self.states),'inference':dict(self.inference),'joints':dict(self.joints),'cameras':list(self.images),'upload':telemetry_view(self.config,self.upload),'events':list(self.events),'workflows':dict(self.workflows),'decisions':list(self.decisions)}
+-    async def status(self,r):return web.json_response(await asyncio.to_thread(self.state))
++    async def status(self,r):return await snapshot_response(self.state)
+     async def history(self,r):
+         q=QueryHistory.Request();q.arm_id=r.query.get('arm','');q.after_sequence=int(r.query.get('after',0));q.page_size=min(500,int(r.query.get('limit',100)))
+         value=asdict(await resolved(self.history_client.call_async(q)))
+diff --git a/scripts/preview-dashboard.py b/scripts/preview-dashboard.py
+index ddee802..25d2941 100644
+--- a/scripts/preview-dashboard.py
++++ b/scripts/preview-dashboard.py
+@@ -291,7 +291,14 @@ class Preview:
+         try:
+             await ws.send_json({"type":"preview_metadata","mock":True,"reference_only":True,"source_time_ns":None,"reference_date":camera["reference_date"]})
+             while not ws.closed:
+-                await ws.send_bytes(content);await asyncio.sleep(.2)
++                await ws.send_bytes(content)
++                if request.query.get('delivery') == 'latest':
++                    async for message in ws:
++                        if message.type == web.WSMsgType.TEXT and message.data == 'next':
++                            break
++                    else:
++                        break
++                await asyncio.sleep(.2)
+         except (ConnectionError,RuntimeError,asyncio.CancelledError):pass
+         finally:await ws.close()
+         return ws
+diff --git a/tests/test_camera_streams.py b/tests/test_camera_streams.py
+index 5c9f589..4428c6c 100644
+--- a/tests/test_camera_streams.py
++++ b/tests/test_camera_streams.py
+@@ -10,16 +10,16 @@ from soarm_station.web_streams import stream_camera_frames
+ 
+ 
+ class CameraStreamTests(unittest.IsolatedAsyncioTestCase):
+-    async def client(self,*,idle=False):
++    async def client(self,*,idle=False,heartbeat=.05):
+         state={'stop':False,'sequence':0};finished=asyncio.Event()
+         def frame():
+             if idle:return None
+             state['sequence']+=1
+-            return b'\xff\xd8fake-jpeg',state['sequence']
++            return state.get('payload',b'\xff\xd8fake-jpeg'),state['sequence']
+         async def handler(request):
+             try:
+                 return await stream_camera_frames(request,frame,lambda:state['stop'],fps=60,
+-                                                  heartbeat=.05,send_timeout=.2,close_timeout=.2)
++                                                  heartbeat=heartbeat,send_timeout=.2,close_timeout=.2)
+             finally:finished.set()
+         app=web.Application();app.router.add_get('/ws/camera/test',handler)
+         server=TestServer(app);await server.start_server()
+@@ -27,6 +27,35 @@ class CameraStreamTests(unittest.IsolatedAsyncioTestCase):
+         self.addAsyncCleanup(client.close)
+         return client,state,finished
+ 
++    async def test_latest_reader_skips_backlog_and_resumes_after_decode(self):
++        client,state,finished=await self.client(heartbeat=5)
++        async with client.ws_connect('/ws/camera/test?delivery=latest') as ws:
++            self.assertEqual((await ws.receive(timeout=1)).data, b'\xff\xd8fake-jpeg')
++            state['payload']=b'old'
++            with self.assertRaises(asyncio.TimeoutError):
++                await ws.receive(timeout=.09)
++            state['payload']=b'newest'
++            await ws.send_str('next')
++            self.assertEqual((await ws.receive(timeout=1)).data, b'newest')
++        await asyncio.wait_for(finished.wait(),1)
++
++    async def test_slow_viewer_gets_smaller_preview_without_changing_original(self):
++        import cv2
++        import numpy as np
++        content=np.random.default_rng(42).integers(0,256,(480,640,3),dtype=np.uint8)
++        _,encoded=cv2.imencode('.jpg',content)
++        original=encoded.tobytes()
++        client,state,_=await self.client(heartbeat=5)
++        state['payload']=original
++        async with client.ws_connect('/ws/camera/test?delivery=latest') as ws:
++            self.assertEqual((await ws.receive(timeout=1)).data, original)
++            await asyncio.sleep(.27)
++            await ws.send_str('next')
++            compact=(await ws.receive(timeout=2)).data
++            self.assertLess(len(compact),len(original))
++            self.assertEqual(cv2.imdecode(np.frombuffer(compact,np.uint8),cv2.IMREAD_COLOR).shape[:2],(240,320))
++            self.assertEqual(state['payload'],original)
++
+     async def test_stream_survives_multiple_heartbeat_periods_without_jpeg_deflate(self):
+         client,state,finished=await self.client()
+         with self.assertNoLogs('aiohttp.server',level='ERROR'):
+diff --git a/tests/test_dashboard_routes.py b/tests/test_dashboard_routes.py
+index f780259..51e4ea8 100644
+--- a/tests/test_dashboard_routes.py
++++ b/tests/test_dashboard_routes.py
+@@ -91,7 +91,12 @@ def test_authenticated_metadata_and_public_allowlisted_assets(tmp_path,monkeypat
+             async with client.get('/api/status',headers=headers) as response:
+                 data=await response.json();assert data['motor_status']['arm1']['motors'][0]['position'] is None
+             for path in ('/api/graph','/api/v1/ros/graph'):
+-                async with client.get(path,headers=headers) as response:assert (await response.json())['schema_version']==1
++                async with client.get(path,headers={**headers,'Accept-Encoding':'gzip'}) as response:
++                    assert response.headers['Content-Encoding']=='gzip'
++                    assert (await response.json())['schema_version']==1
++                async with client.get(path,headers={**headers,'Accept-Encoding':'identity'}) as response:
++                    assert 'Content-Encoding' not in response.headers
++                    assert (await response.json())['schema_version']==1
+             async with client.ws_connect('/ws/camera/forward',protocols=['soarm_station',token]) as ws:
+                 assert ws.protocol=='soarm_station'
+                 assert (await ws.receive(timeout=2)).data.startswith(b'\xff\xd8')
+diff --git a/tests/test_dashboard_transport.mjs b/tests/test_dashboard_transport.mjs
+index d3f7c9e..a3252aa 100644
+--- a/tests/test_dashboard_transport.mjs
++++ b/tests/test_dashboard_transport.mjs
+@@ -121,7 +121,7 @@ function fixture(options = {}) {
+     }
+     send(body) {
+       assert.equal(this.readyState, 1);
+-      this.sent.push(JSON.parse(body));
++      this.sent.push(body === "next" ? body : JSON.parse(body));
+     }
+     message(value) {
+       this.onmessage?.({
+@@ -1165,12 +1165,15 @@ test("camera URLs decode before publication, retire after display boundary, and
+   });
+   const ws = f.sockets[0];
+   ws.open();
++  assert.equal(new URL(ws.url).searchParams.get("delivery"), "latest");
+   ws.message(new Blob(["one"]));
+   await flush();
+   assert.equal(frames.length, 0);
++  assert.deepEqual(ws.sent, []);
+   decoding[0].resolve();
+   await flush();
+   assert.equal(frames.length, 1);
++  assert.deepEqual(ws.sent, ["next"]);
+   const first = frames[0].url;
+   ws.message(new Blob(["two"]));
+   await flush();
+diff --git a/web/app.js b/web/app.js
+index 4f3e505..88b74dd 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -328,6 +328,7 @@ async function setPage(value, { fromHash = false, initial = false } = {}) {
+   policies?.setVisible(page === "policies");
+   if (page === "graph" && connected) graph.refresh();
+   currentPage = page;
++  syncCameraStreams();
+   if (!fromHash && location.hash !== "#" + page) history.pushState(null, "", "#" + page);
+   return true;
+   } finally { changingPage = false; }
+@@ -1319,6 +1320,24 @@ function refreshCameraLabels() {
+     item.fig.setAttribute("aria-label", `Make ${name} primary camera`);
+   }
+ }
++function syncCameraStreams() {
++  const visible = currentPage === "operations" && !document.hidden && client.connected;
++  for (const [id, view] of cameraFrames) {
++    if (visible && !view.stopStream) {
++      view.stopStream = client.openCamera(id, view.onFrame);
++    } else if (!visible && view.stopStream) {
++      view.stopStream();
++      view.stopStream = null;
++      view.img.removeAttribute("src");
++      view.fig.classList.remove("has-frame", "stale");
++      view.lastFrameAt = view.lastAt = view.frames = 0;
++      view.fps = null;
++      view.status.textContent = "Waiting for frames";
++    }
++  }
++}
++document.addEventListener("visibilitychange", syncCameraStreams);
++
+ function updateCameras(ids) {
+   refreshCameraLabels();
+   if (JSON.stringify(ids) === JSON.stringify(cameraIds)) return;
+@@ -1441,7 +1460,7 @@ function updateCameras(ids) {
+     };
+     fig.onpointerup = finishDrag;
+     fig.onpointercancel = finishDrag;
+-    client.openCamera(id, (frame) => {
++    item.onFrame = (frame) => {
+       const item = cameraFrames.get(id);
+       if (!item) return;
+       if (frame.url) {
+@@ -1475,8 +1494,9 @@ function updateCameras(ids) {
+                 ? "Frame unavailable"
+                 : frame.state;
+       }
+-    });
++    };
+   }
++  syncCameraStreams();
+   arrangeCameras();
+ }
+ function placeCamera(id, rect) {
+diff --git a/web/graph.js b/web/graph.js
+index 484fbb0..6be7b9b 100644
+--- a/web/graph.js
++++ b/web/graph.js
+@@ -846,6 +846,7 @@ export class GraphExplorer {
+     const watch=this.data?.watch;
+     if(!this.liveWatch.enabled){el.textContent='Live monitoring paused';return;}
+     if(!this.connected){el.textContent='Live monitoring paused · connection unavailable';return;}
++    if(!this.data){el.textContent='Waiting for graph data…';return;}
+     if(!watch?.enabled){el.textContent='Live monitoring unavailable on this backend';return;}
+     if(this.liveWatch.error){el.textContent=this.liveWatch.error;return;}
+     const coverage=watch.coverage||{};
+diff --git a/web/transport.js b/web/transport.js
+index 432e810..f4c6fc5 100644
+--- a/web/transport.js
++++ b/web/transport.js
+@@ -59,6 +59,7 @@ export class StationClient {
+     manualHz = 100,
+     heartbeatMs = 100,
+     requestTimeoutMs = 5000,
++    graphRequestTimeoutMs = 15000,
+     ackTimeoutMs = 2000,
+   } = {}) {
+     const g = globalThis;
+@@ -90,6 +91,7 @@ export class StationClient {
+       operationPollMs,
+       heartbeatMs,
+       requestTimeoutMs,
++      graphRequestTimeoutMs,
+       ackTimeoutMs,
+       manualMs: 1000 / manualHz,
+     };
+@@ -227,7 +229,8 @@ export class StationClient {
+     const timer = this.env.setTimeout(() => {
+       timedOut = true;
+       controller.abort();
+-    }, this.timing.requestTimeoutMs);
++    }, body === undefined && ["/api/v1/ros/graph", "/api/graph"].includes(path)
++      ? this.timing.graphRequestTimeoutMs : this.timing.requestTimeoutMs);
+     try {
+       const response = await this.env.fetch(url, {
+         method: body === undefined ? "GET" : "POST",
+@@ -1608,7 +1611,7 @@ export class StationClient {
+     let ws;
+     try {
+       ws = new this.env.WebSocket(
+-        this._url(`/ws/camera/${encodeURIComponent(camera.id)}`, true),
++        this._url(`/ws/camera/${encodeURIComponent(camera.id)}?delivery=latest`, true),
+         this._socketProtocols(),
+       );
+     } catch (error) {
+@@ -1726,6 +1729,10 @@ export class StationClient {
+     } finally {
+       if (camera.closed) this._releaseCameraURL(camera, url);
+       camera.busy = false;
++      if (!camera.closed && camera.epoch === epoch && camera.ws?.readyState === 1) {
++        try { camera.ws.send("next"); }
++        catch { this._retryCamera(camera, "Camera connection interrupted"); }
++      }
+       if (!camera.closed && camera.pending) this._cameraDecode(camera);
+     }
+   }
+-- 
+2.33.0
+
