@@ -110,10 +110,10 @@ native command expiry stayed as configured.
 The direct path used ordinary authenticated SSH from Mac `192.168.1.129`
 to Pi `192.168.1.113`, on the same Wi-Fi subnet. Direct LAN HTTPS returned
 401 as configured. The local tunnel binds only the Mac's loopback interface
-and forwards to the Pi's loopback dashboard. Open
-[`https://127.0.0.1:18443/`](https://127.0.0.1:18443/) while the tunnel is
-running. If the Mac restarts, recheck the Pi's current LAN address and start
-the tunnel again. For a foreground tunnel on the verified address:
+and forwards to the Pi's loopback dashboard. On November 29 the original
+certificate covered `https://127.0.0.1:18443/`. After the November 30 switch
+to a publicly trusted certificate, use the Pi's full Tailscale hostname for
+browser access. The tunnel command below records the Wi-Fi test setup.
 
 ```sh
 ssh -NT -o ExitOnForwardFailure=yes -o IdentitiesOnly=yes -o HostKeyAlgorithms=ssh-ed25519 \
@@ -193,3 +193,43 @@ at the selected resolution. A live Chrome test with camera WebSockets blocked
 received distinct capture timestamps from all roles at all four selectable
 sizes, and snapshot polling stopped when Operations was hidden. The operator's
 refreshed Tailscale tab displayed all three feeds at 320×240 and 5.4–6.7 FPS.
+
+## HTTPS and browser certificate trust on November 30, 2026
+
+For setup and renewal on another station, see the
+[Tailscale HTTPS certificate guide](https://github.com/vincent-tvincent/soarm-station-runtime/blob/main/docs/tailscale-https.md).
+
+At runtime revision `d5505fa`, the Pi dashboard listened on TCP 8443. A Mac
+client that trusted the Pi's verified public certificate negotiated TLS 1.3,
+received HTTP 200 for the dashboard and received a JPEG over WSS. Plain HTTP
+on 8443 closed without a response. Ports 80 and 443 refused the connection.
+
+The active profile used `tls/cert.pem` and `tls/key.pem`. The certificate was
+self-signed, valid through November 13, 2027, and covered the Pi's full
+Tailscale hostname and loopback. macOS returned `CSSMERR_TP_NOT_TRUSTED` using
+its default trust settings. Tailscale advertised the Pi's full hostname in
+`CertDomains` and reported no Serve configuration. Station loads the configured
+certificate at startup. Provisioning and renewing a browser-trusted certificate
+for that hostname is a deployment step.
+
+A later November 30 check found a Let's Encrypt certificate for the full Pi
+hostname in `local/tls/station.crt`. The Station user could load it together
+with `local/tls/station.key`. The active profile still named `tls/cert.pem`
+and `tls/key.pem`, and the fingerprint served on 8443 matched the original
+self-signed certificate.
+
+At 22:42 PST the active profile was switched to `tls/station.crt` and
+`tls/station.key` while the arm was idle with permission off. The previous
+profile was backed up on the Pi at
+`local/pi-writable.yaml.before-trusted-tls-20261130-224213`. Only the dashboard
+node reloaded. The Station launch PID and native controller boot ID stayed the
+same. The certificate is valid through March 1, 2027 at 05:36 UTC.
+
+Using `https://ubuntu-pi.tail521c60.ts.net:8443/`, macOS system curl verified
+the chain and received HTTP 200. Fresh Chrome with default certificate checks
+reported a secure context and TLS 1.3. The served leaf fingerprint matched
+`station.crt`. A camera WSS client using the system CA bundle received a JPEG.
+The public certificate covers only the full Tailscale hostname. IP-address
+URLs and clients pinned to the old self-signed leaf require a different
+connection setup. The PlatformIO Python on this Mac had no default CA bundle;
+using `/etc/ssl/cert.pem` successfully verified the public chain.

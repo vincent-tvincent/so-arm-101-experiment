@@ -24,6 +24,9 @@ workflow documentation.
 
 ## Start here
 
+For a browser-trusted Pi dashboard over Tailscale, follow the
+[Station HTTPS certificate guide](https://github.com/vincent-tvincent/soarm-station-runtime/blob/main/docs/tailscale-https.md).
+
 Read the project documentation before running hardware commands:
 
 - [`doc/hardware-detection.md`](doc/hardware-detection.md) records the verified
