@@ -233,3 +233,150 @@ The public certificate covers only the full Tailscale hostname. IP-address
 URLs and clients pinned to the old self-signed leaf require a different
 connection setup. The PlatformIO Python on this Mac had no default CA bundle;
 using `/etc/ssl/cert.pem` successfully verified the public chain.
+
+### Three-camera timestamp matching — December 1, 2026
+
+At Station revision `ee65c4c`, an eight-second read-only sample of the Pi's
+native camera snapshots observed 146 distinct forward frames, 116 overview
+frames and 117 wrist frames. The observer polled the published native snapshot
+at roughly 20 ms intervals and deduplicated each camera by capture sequence.
+An offline match took one frame per role in timestamp order, consumed each
+frame once, and discarded the oldest unmatched frame if the three-way span
+exceeded the limit.
+
+| Maximum span between earliest and latest frame | Complete triples observed |
+|---|---:|
+| Exact, 5, 10 or 15 ms | 0 |
+| 20 ms | 29 |
+| 25 ms | 62 |
+| 33 ms | 85 |
+
+The timestamps come from the Pi immediately after OpenCV returns each camera
+read. This sample measures host-side frame alignment over one short interval.
+Sensor exposure timing and sustained three-camera bundle rate remain
+unverified. [Capture timestamp source](https://github.com/vincent-tvincent/soarm-station-runtime/blob/ee65c4cd48393269729d0a5988b84a516a38d50d/python/soarm_station/camera.py#L125-L143)
+
+### External observation API — December 1, 2026
+
+The Pi runs [fcbf583](https://github.com/vincent-tvincent/soarm-station-runtime/commit/fcbf58327d69f4e9d12c3e661dfe2a324f998aee).
+An external client can call `GET /api/arms/arm1/observation?max_skew_ms=25&max_age_ms=250&wait_ms=300`
+for one complete set of original camera JPEGs, measured joints and arm status.
+The web gateway matches recent independent messages on demand. A subscribed
+ROS client receives the same bundle on `/soarm_station/arms/arm1/observation`.
+Single-camera JPEG and WebSocket reads still select the latest individual frames.
+[Contract and example](https://github.com/vincent-tvincent/soarm-station-runtime/blob/fcbf58327d69f4e9d12c3e661dfe2a324f998aee/docs/web-api.md#time-matched-observations)
+
+The Pi passed 125 matching, ROS serialization, route and camera tests. Live
+testing recovered three decodable 640×480 JPEGs and matched their hashes and
+the complete joint/status messages to the original ROS inputs. Twelve single-camera
+reads returned twelve distinct stamps during concurrent bundled reads. Repeated
+reads can return the same valid set; a best-effort depth-one ROS subscriber can
+miss publications during bursts. Only the dashboard process was reloaded;
+the native arm boot and controller session stayed the same.
+
+From the Mac over Tailscale, three of six reads at a 25 ms spread and 300 ms wait
+returned complete sets (17.65, 23.22 and 19.32 ms). Three returned HTTP 503
+because a complete set was unavailable within those limits. The successful
+requests took 0.73–1.09 s end to end including a fresh TLS connection, transfer
+and image decoding. Frame spread and freshness at the Pi are distinct from
+age on arrival at an external controller.
+
+### Dashboard preview frame-rate diagnosis — December 1, 2026
+
+The deployed dashboard opens one secure WebSocket (TCP) per camera. Its
+`delivery=latest` mode sends one JPEG, waits for the browser to decode it
+and return the application message `next`, then sends the next available
+frame. The server polls for new frames up to 30 times per second.
+
+An isolated Chrome session on the Mac measured all three 320×240 previews
+over the same authenticated Tailscale path. The middle run changed only the
+test session's delivery query, so both modes used the same WSS transport and
+resolution. Counts are image-element updates per second over 12 seconds.
+
+| Preview | Normal | Same TCP stream, per-frame wait disabled | Normal repeat |
+|---|---:|---:|---:|
+| Forward | 4.50 | 14.17 | 4.25 |
+| Overview | 4.25 | 12.33 | 4.25 |
+| Wrist | 4.25 | 12.00 | 4.17 |
+
+All streams stayed on WSS. None fell back to HTTPS polling or reconnected
+during measurement. Tailscale reported a Los Angeles DERP relay with ping
+samples of 134–702 ms. On Pi loopback, the standard three-preview mode
+delivered 14.03, 12.01 and 11.72 FPS respectively. Actual source delivery was
+about 13–16 FPS despite 30 FPS negotiated. The external A/B identifies an
+application-level round-trip bottleneck for the observed low frame rate. The
+test counted delivered frames; glass-to-glass delay was not measured. The
+deployed dashboard video transport and pacing settings were left in place.
+
+### Continuous all-camera publisher and latest-set API — December 1, 2026
+
+The Pi runs [753f6e7](https://github.com/vincent-tvincent/soarm-station-runtime/commit/753f6e76e7747fafc1f068a175789d5c65cf3069).
+Its dedicated ROS node `/soarm_station/camera_sync_node` subscribes to the
+individual compressed camera streams and publishes complete three-camera
+packages on `/soarm_station/camera/synchronized`. External clients can retrieve
+the last fresh publication with `GET /api/cameras/synchronized`. HTTP reads
+neither create new sets nor consume them. The configured default maximum
+timestamp spread is 25 ms. A GET's maximum age defaults to 250 ms.
+
+In an eight-second interval without any HTTP calls, the independent ROS
+subscriber received 62 successive complete sets (7.75 Hz). All 186 JPEGs,
+camera IDs and source headers matched the individual feeds, with no frame
+used twice. Median source spread was 20.47 ms and the maximum was 24.76 ms.
+Of 14 subsequent GET requests, 11 returned packages identical to ROS messages
+and three returned HTTP 503. Eight of the successful results were already
+observed on ROS before those HTTP calls started. Individual reads and the
+earlier per-arm observation endpoint remained operational. On the Pi 146
+tests and four subtests passed.
+
+Normal station launch now supervises the new node. To install it without
+interrupting the running arm or camera owner, a transient user unit for this
+launch runs the node until the original ROS launch PID exits. The next normal
+launch starts it directly. The web gateway alone reloaded for the added route,
+and the native arm runtime boot and controller session were preserved.
+[API guide](https://github.com/vincent-tvincent/soarm-station-runtime/blob/753f6e76e7747fafc1f068a175789d5c65cf3069/docs/web-api.md#continuous-camera-frame-sets)
+
+### WebRTC camera previews — December 1, 2026
+
+The Pi runs [bafbf7a](https://github.com/vincent-tvincent/soarm-station-runtime/commit/bafbf7a3f13d93b3ba23a40f992bbe4a51098349).
+Each camera negotiates its own receive-only browser video track over HTTPS
+and sends media over ICE/UDP with DTLS-SRTP. A stalled or unreachable UDP
+path falls back to a continuously pushed JPEG WebSocket. Both paths present
+frames without per-frame application acknowledgments. The [caption update](https://github.com/vincent-tvincent/soarm-station-runtime/commit/f82da240b56afb4127e04b32017133f513b726de)
+displays only FPS and resolution during normal playback. The gateway reloaded while the native arm owner and
+controller session stayed live.
+
+Chrome on the Mac verified nominated UDP host candidates, connected DTLS,
+inbound VP8 packets and locally presented frames on all three cameras.
+Signaling used the Tailscale HTTPS hostname. ICE chose the Pi's LAN address.
+The earlier default JPEG preview traversed the relayed Tailscale route. These
+readings therefore measure the complete user-facing change, including its
+selected network path.
+
+| 320 × 240 feed | Previous preview (FPS) | WebRTC window 1 (FPS) | WebRTC window 2 (FPS) |
+|---|---:|---:|---:|
+| Forward | 3.33 | 11.50 | 12.83 |
+| Overview | 3.42 | 9.33 | 11.33 |
+| Wrist | 3.42 | 10.42 | 12.17 |
+
+Each window ran for 12 seconds. Each camera kept presenting video across
+Equal, Primary and Floating layouts. Leaving Operations closed all three
+peers. A separate Chrome test made the UDP candidates unreachable. All
+three cameras recovered via WSS and the browser sent no application-level
+frame acknowledgments. The Pi passed 59 focused backend tests and the Mac
+passed 519 frontend tests. [Protocol and signaling](https://github.com/vincent-tvincent/soarm-station-runtime/blob/bafbf7a3f13d93b3ba23a40f992bbe4a51098349/docs/web-api.md#browser-camera-video-over-udp)
+
+A separate eight-second Chrome run counted the browser compositor’s
+`presentedFrames` (callbacks can cover multiple presented frames).
+At 320×240 it presented 18.38 FPS forward, 14.00 FPS overview and 13.88 FPS
+wrist. Changing the shared resolution to 160×120 replaced all three peers
+and produced 160×120 UDP video on every feed.
+
+A constrained Tailscale-only ICE check was also run in an isolated browser.
+The first trial received video and then fell back to WSS. A second ten-second
+trial sustained all three streams over selected UDP host candidates. After
+filtering the Pi's host candidates to its Tailscale addresses, Chrome selected
+IPv6 and counted 16.9, 13.6 and 13.7 presented FPS respectively. The test script
+expected an IPv4 classification and flagged this run despite connected DTLS,
+received/decoded RTP and no WSS fallback during that window. The two short
+runs show the overlay path can carry UDP media and that its availability
+varied. Tailscale can carry that application traffic through its own relay.
